@@ -86,7 +86,9 @@ class ExpressionLanguage (Expr : Type) where
   /-- The result of the expression bound to a schema, for the given field values. -/
   evaluate : Context → Schema → Expr → (FieldId → Option Value) → Option Value
 
-/-- Whether the result of an expression depends only on the values of the fields that it references. -/
+/-- Whether the result of an expression depends only on the values of the fields that it references.
+
+The result type must not depend on the context either. This needs no condition, because `resultType` has no context. -/
 def ExpressionLanguage.Pure {Expr : Type} [ExpressionLanguage Expr] (expr : Expr) : Prop :=
   ∀ (context context' : Context Expr) (schema : Schema) (values values' : FieldId → Option Value),
     (∀ id, .id id ∈ references expr → values id = values' id) →

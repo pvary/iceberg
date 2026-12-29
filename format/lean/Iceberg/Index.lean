@@ -48,7 +48,6 @@ The specification is modeled as follows:
 The model takes the following for granted. A theorem says nothing about an index for which one of them does not hold:
 
 * All engines compare and promote values in the same way.
-* The result type of an expression does not depend on the context in which it is evaluated.
 * A snapshot ID always identifies the same rows and schema, and is not reused after the snapshot expires.
 * Where the specification says that a file name or an `extract-id` must be unique, it is also not reused after the file
   is deleted or the extract is removed.
