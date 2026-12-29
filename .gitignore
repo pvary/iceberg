@@ -82,3 +82,6 @@ derby.log
 
 # claude code
 .claude/
+
+# lean build
+.lake/
