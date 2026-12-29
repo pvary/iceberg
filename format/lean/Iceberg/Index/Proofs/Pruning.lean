@@ -28,7 +28,7 @@ A scan returns exactly the index entries of the live rows for which its filter i
   region file that is above the range. Ranges can also split an index into shards that are loaded separately:
   `shards_cover_index`. A range of a column is such a range, if the first field of the ordering key is an order
   preserving expression of the column: `column_range_is_key_range`.
-* The bounds in `content_stats`, for a range of values of any field: `stats_scan_exact`, `column_stats_scan_exact`.
+* The bounds in `content_stats`, for a range of values of any field: `stats_scan_exact`.
 -/
 
 open Iceberg.ExpressionLanguage (Context)
@@ -211,13 +211,16 @@ theorem filter_skips {keep : Region → Bool} {filter : IndexEntry → Bool} : �
     · rename_i skipped
       exact .skip (fun entry he => Bool.eq_false_iff.mpr fun hf => skipped (needed region (.head _) entry he hf)) rest
 
-/-- A scan that skips region files by the bounds of a field is exact. The field can be any stored field or stats-only
-field that has a value for every index entry. -/
-theorem stats_scan_exact {context : Context Expr} {metadata : IndexMetadata Expr} {extract : Extract}
-    {data : ExtractData} {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
-    (valid : data.Valid context metadata extract) (indexes : data.Indexes table metadata extract snapshot)
-    (reader : Context Expr) (id : FieldId) (range : ValueRange) (filter : IndexEntry → Bool)
-    (has_value : ∀ r ∈ data.regions, ∀ entry ∈ r.entries, (fieldValue? reader metadata data.schema entry id).isSome)
+/-- A scan that skips region files by the bounds of a field is exact. The field can be any stats-only field, or any
+stored field that is not nested in a list or map.
+
+The expression of a stats-only field can have no result for some rows. Their region files have no bounds of the field,
+so they are not skipped. -/
+theorem stats_scan_exact {context : Context Expr} {metadata : IndexMetadata Expr} {files : Files Expr}
+    {extract : Extract} {data : ExtractData} {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
+    (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
+    (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) {id : FieldId}
+    (field_exists : (metadata.fieldType? data.schema id).isSome) (range : ValueRange) (filter : IndexEntry → Bool)
     (in_range : ∀ entry v, fieldValue? reader metadata data.schema entry id = some v → filter entry →
       range.Contains v) :
     ScanIsExact metadata data.schema snapshot (data.regions.filter (Region.mayContain id range)) filter := by
@@ -228,27 +231,24 @@ theorem stats_scan_exact {context : Context Expr} {metadata : IndexMetadata Expr
   | some field =>
     obtain ⟨stats, hs, find⟩ := Option.bind_eq_some_iff.mp found
     have same_id : field.fieldId = id := by simpa using List.find?_some find
-    have same (entry : IndexEntry) := congrFun (fieldValue_same_in_every_context wf reader context data.schema entry) id
-    simp only [same] at has_value in_range
-    obtain ⟨values, map, _⟩ := mapM_isSome (has_value r hr)
+    have mem_stats := List.mem_of_find?_eq_some find
+    have region_valid := valid.regions_valid r hr
+    have has_value : ∀ entry ∈ r.entries, (fieldValue? context metadata data.schema entry id).isSome := by
+      cases stats_only : metadata.statsField? id with
+      | some stats_field =>
+        have same : stats_field.fieldId = id := by simpa using List.find?_some stats_only
+        have mem := List.mem_map_of_mem (f := (·.fieldId)) (List.mem_of_find?_eq_some stats_only)
+        exact same_id ▸ region_valid.stats_have_values stats hs field mem_stats (same_id ▸ same ▸ mem)
+      | none =>
+        unfold IndexMetadata.fieldType? at field_exists
+        rw [stats_only, Option.isSome_map] at field_exists
+        obtain ⟨_, stored⟩ := Option.isSome_iff_exists.mp field_exists
+        exact fun entry he => stored_field_has_value wf (read_schema_and_keys read).1 stored context
+          (region_valid.entries_conform entry he)
+    simp only [fieldValue_same_in_every_context wf reader context] at in_range
+    obtain ⟨values, map, _⟩ := mapM_isSome has_value
     obtain ⟨v, mem, hv⟩ := mem_of_mapM_left map he
-    have describes := (valid.regions_valid r hr).stats_describe_entries stats hs field (List.mem_of_find?_eq_some find)
-      values (same_id ▸ map)
+    have describes := region_valid.stats_describe_entries stats hs field mem_stats values (same_id ▸ map)
     exact mayContain_of_contains describes mem (in_range entry v hv hf)
-
-/-- A scan that skips region files by the bounds of a stored column is exact. -/
-theorem column_stats_scan_exact {context : Context Expr} {metadata : IndexMetadata Expr} {extract : Extract}
-    {data : ExtractData} {files : Files Expr} {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
-    (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
-    (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) {id : FieldId} {field : Field}
-    (stored : data.schema.singleValuedField? id = some field) (range : ValueRange) (filter : IndexEntry → Bool)
-    (in_range : ∀ entry v, fieldValue? reader metadata data.schema entry id = some v → filter entry →
-      range.Contains v) :
-    ScanIsExact metadata data.schema snapshot (data.regions.filter (Region.mayContain id range)) filter :=
-  stats_scan_exact wf valid indexes reader id range filter
-    (fun r hr entry he =>
-      stored_field_has_value wf (read_schema_and_keys read).1 stored reader
-        ((valid.regions_valid r hr).entries_conform entry he))
-    in_range
 
 end Iceberg.Index

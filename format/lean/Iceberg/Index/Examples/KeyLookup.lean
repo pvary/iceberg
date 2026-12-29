@@ -19,6 +19,8 @@ under the License.
 
 import Iceberg.Index.Proofs.Commits
 import Iceberg.Index.Proofs.Evolution
+import Iceberg.Index.Proofs.Writer
+import Std.Data.String.ToNat
 
 /-!
 # Example: Key Lookup Index (Appendix C)
@@ -29,6 +31,8 @@ The example of `index-spec.md`, Appendix C, and proofs that it follows the speci
 * The three index metadata files are well-formed: `metadata1_wellFormed`, `metadata2_wellFormed`,
   `metadata3_wellFormed`.
 * Both extracts are correct indexes of their snapshots: `extract1_correct`, `extract2_correct`.
+* The writer of `Writer.lean` creates exactly the files of the first extract: `writer_creates_extract1`. The conditions
+  for it hold: `choices1_valid`, `snapshot1_indexable`.
 * The index can be created, refreshed, and reduced to its second extract by valid commits, while snapshots are added to
   the table and expire: `created_reachable`, `refreshed_reachable`, `dropped_reachable`. A stale commit is rejected:
   `refreshed_rejects_stale_commit`.
@@ -328,6 +332,7 @@ theorem region_valid (tracked : TrackingFileEntry) (entries : List IndexEntry) (
   max_ordering_key := max
   stats_unique := by simp [region, no_stats]
   stats_fields_exist := by simp [region, no_stats]
+  stats_have_values := by simp [region, no_stats]
   stats_describe_entries := by simp [region, no_stats]
 
 theorem matchesSource :
@@ -395,6 +400,57 @@ theorem extract2_correct (snapshots : List Snapshot) (files : Files Expr)
       simp only [List.count_cons, List.count_nil]
       omega
     exact perm _ _ _ _ _ _ _
+
+/-! ## Writing the first extract -/
+
+/-- The choices of the writer of the first extract. A new region file starts after three index entries. -/
+def choices1 : WriterChoices :=
+  { extractId := extract1.extractId
+    timestampMs := extract1.timestampMs
+    format := .parquet
+    targetRecordCount := 3
+    trackingFile := trackingPath1
+    regionFile := fun position => indexLocation ++ "/data/region-0000" ++ toString (position + 1) ++ ".parquet"
+    keyId := none
+    keyMetadata := []
+    regionFileSize := fun entries => if entries.length = 3 then 1160 else 1024
+    trackingFileSize := fun _ => 4382 }
+
+/-- The writer creates exactly the files of the first extract. -/
+theorem writer_creates_extract1 : writeExtract () metadata1 extractSchema choices1 snapshot1 =
+    some { extract := extract1, tracking := trackingFile1
+           regions := [(tracked1, regionFile1), (tracked2, regionFile2)] } := by
+  have split : writeExtract () metadata1 extractSchema choices1 snapshot1 = some (writeFiles choices1 extractSchema
+      snapshot1 [region1.keys.zip region1.entries, region2.keys.zip region2.entries]) := rfl
+  have path1 : choices1.regionFile 0 = regionPath1 := by decide
+  have path2 : choices1.regionFile 1 = regionPath2 := by decide
+  simp only [split, writeFiles, writeRegion, List.zipIdx, List.map, path1, path2]
+  rfl
+
+theorem choices1_valid : choices1.Valid metadata1 snapshot1 where
+  region_files_absolute position := by
+    simp only [choices1, indexLocation, isAbsolute, String.toList_append]
+    rfl
+  region_files_unique i j same := by
+    simp only [choices1, String.append_assoc, String.append_right_inj, String.append_left_inj] at same
+    exact Nat.succ.inj (Nat.repr_injective same)
+  tracking_file_unique position same := by
+    have path : resolve metadata1.location choices1.trackingFile = trackingPath1 := by decide
+    have same := congrArg String.toList (path ▸ same)
+    simp [choices1, trackingPath1, indexLocation, String.toList_append] at same
+  encrypted := nofun
+
+/-- The first snapshot meets the conditions of `writer_creates_correct_extract`. -/
+theorem snapshot1_indexable : Indexable () (events [snapshot1]) metadata1 extractSchema snapshot1 ∧
+    ∀ row ∈ snapshot1.liveRows, row.Conforms eventsSchema := by
+  refine ⟨⟨⟨eventsSchema, rfl, matchesSource _ _ _⟩, ?_, fun row h entry he field hf _ => ?_⟩, fun row h => ?_⟩
+  · show ∀ identity ∈ metadata1.identityFields, _
+    decide
+  all_goals
+    simp only [snapshot1, List.mem_cons, List.not_mem_nil, or_false] at h
+  · obtain rfl := List.mem_singleton.mp hf
+    rcases h with rfl | rfl | rfl | rfl | rfl <;> obtain rfl := Option.some.inj he <;> rfl
+  · rcases h with rfl | rfl | rfl | rfl | rfl <;> constructor <;> decide
 
 /-! ## The lifecycle of the index -/
 

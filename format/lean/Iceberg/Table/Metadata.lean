@@ -112,6 +112,14 @@ structure StatsField (Expr : Type) where
 /-- The values of one row by field ID, including the metadata columns of the row. -/
 abbrev Row := FieldId → Value
 
+/-- Whether the values of a row belong to the types of its columns. Fields nested in a list or map are checked with the
+list or map. -/
+structure Row.Conforms (schema : Schema) (row : Row) : Prop where
+  table_fields : ∀ nested ∈ schema.allFields, nested.singleValued →
+    nested.field.type.admits (!nested.nullable) (row nested.field.id)
+  metadata_columns : ∀ column ∈ metadataColumns, ∀ type ∈ column.type,
+    (IcebergType.primitive type).admits false (row column.id)
+
 structure Snapshot where
   snapshotId : Int
   schemaId : Option Nat

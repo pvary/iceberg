@@ -26,6 +26,7 @@ A formal model of `index-spec.md`. This file contains the rules of the specifica
 
 * `Iceberg/Table` and `Iceberg/Expressions.lean`: the parts of `spec.md` and `expressions-spec.md` that it refers to.
 * `Iceberg/Index/Reader.lean`: how a reader uses an index.
+* `Iceberg/Index/Writer.lean`: how a writer creates an extract.
 * `Iceberg/Index/Proofs`: theorems.
 * `Iceberg/Index/Examples`: examples, including Appendix C.
 
@@ -454,6 +455,10 @@ structure Region.Valid (context : Context Expr) (metadata : IndexMetadata Expr) 
   stats_unique : ∀ stats ∈ region.tracked.contentStats, (stats.map (·.fieldId)).Nodup
   stats_fields_exist : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats, canStoreStats field.fieldId ∧
     (field.fieldId ∈ schema.allFields.map (·.field.id) ∨ field.fieldId ∈ metadata.statsFields.map (·.fieldId))
+  /-- A stats-only field has no statistics if its expression has no result for an index entry. -/
+  stats_have_values : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats,
+    field.fieldId ∈ metadata.statsFields.map (·.fieldId) → ∀ entry ∈ region.entries,
+      (fieldValue? context metadata schema entry field.fieldId).isSome
   /-- Statistics of fields nested in a list or map are not checked. -/
   stats_describe_entries : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats,
     ∀ values ∈ region.entries.mapM (fieldValue? context metadata schema · field.fieldId), field.Describes values

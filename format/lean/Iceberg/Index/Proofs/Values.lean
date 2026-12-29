@@ -95,7 +95,8 @@ theorem eq_of_nodup_map {α β : Type} {f : α → β} {l : List α} (nodup : (l
   subst same; rfl
 
 /-- Finding an element by a unique ID returns that element. -/
-theorem find_of_nodup {α : Type} {id : α → Nat} {l : List α} (unique : (l.map id).Nodup) {a : α} (mem : a ∈ l) :
+theorem find_of_nodup {α β : Type} [BEq β] [LawfulBEq β] {id : α → β} {l : List α}
+    (unique : (l.map id).Nodup) {a : α} (mem : a ∈ l) :
     l.find? (id · == id a) = some a := by
   cases found : l.find? (id · == id a) with
   | none => simpa using List.find?_eq_none.mp found a mem
@@ -281,13 +282,15 @@ theorem stored_field_has_value {metadata : IndexMetadata Expr} (wf : metadata.We
 
 /-! ## Ordering keys -/
 
-/-- Every value of an ordering key is equal to itself, because its type has an order. -/
-theorem fieldValue_self [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
+/-- Every value of an ordering key belongs to a type that has an order. -/
+theorem fieldValue_admits [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
     (wf : metadata.WellFormed) {schema : Schema} (hs : schema ∈ metadata.schemas) {entry : IndexEntry}
     (conform : fieldsAdmit schema.fields entry) {id : FieldId} (hi : id ∈ metadata.orderingKey) {v : Value}
-    (hv : fieldValue? context metadata schema entry id = some v) : v.order? v = some .eq := by
+    (hv : fieldValue? context metadata schema entry id = some v) :
+    ∃ type, metadata.fieldType? schema id = some (.primitive type) ∧ type.isOrdered ∧
+      (IcebergType.primitive type).admits false v := by
   obtain ⟨type, ht, ordered⟩ := wf.ordering_key_primitive id hi schema hs
-  refine order_self type ordered v ?_
+  refine ⟨type, ht, ordered, ?_⟩
   unfold fieldValue? at hv
   unfold IndexMetadata.fieldType? at ht
   cases stats : metadata.statsField? id with
@@ -303,6 +306,14 @@ theorem fieldValue_self [LawfulExpressionLanguage Expr] {context : Context Expr}
     have same := eq_of_nodup_map (wf.schemas_well_formed schema hs).field_ids_unique mem' mem (hid'.trans hid.symm)
     rw [← ht, ← same]
     exact admits
+
+/-- Every value of an ordering key is equal to itself, because its type has an order. -/
+theorem fieldValue_self [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
+    (wf : metadata.WellFormed) {schema : Schema} (hs : schema ∈ metadata.schemas) {entry : IndexEntry}
+    (conform : fieldsAdmit schema.fields entry) {id : FieldId} (hi : id ∈ metadata.orderingKey) {v : Value}
+    (hv : fieldValue? context metadata schema entry id = some v) : v.order? v = some .eq :=
+  have ⟨type, _, ordered, admits⟩ := fieldValue_admits wf hs conform hi hv
+  order_self type ordered v admits
 
 theorem compareKeys_self_of_values : ∀ {key : OrderingKey}, (∀ v ∈ key, v.order? v = some .eq) →
     compareKeys key key = some .eq

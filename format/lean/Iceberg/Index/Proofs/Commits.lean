@@ -233,6 +233,9 @@ theorem region_valid (same : SameMeaning context context' old new) {schema : Sch
       rw [← id]
       exact valid.ordering_key_values_unchanged field' hf' (by rw [id, ← same.ordering_key]; exact key) pair hp
     stats_fields_exist := by rw [same.stats_ids]; exact valid.stats_fields_exist
+    stats_have_values := fun stats hs field hf stats_only entry he => by
+      rw [same.field_value]
+      exact valid.stats_have_values stats hs field hf (same.stats_ids ▸ stats_only) entry he
     stats_describe_entries := fun stats hs field hf values hv =>
       valid.stats_describe_entries stats hs field hf values (by
         rw [← mapM_congr fun entry _ => same.field_value schema entry field.fieldId]; exact hv) }
