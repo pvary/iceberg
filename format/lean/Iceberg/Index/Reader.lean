@@ -27,7 +27,9 @@ entries, and returns the index entries for which a filter is true (`scan`). It s
 
 * A complete ordering key, for a lookup: `regionFor?`. In the region file, it can read only the matching index entries,
   because they are next to each other: `readRun`.
-* A range of ordering keys or key prefixes: `regionsInRange`. A range of a column can be such a range as well.
+* Several complete ordering keys, for a batch lookup: `regionsForKeys`.
+* A range of ordering keys or key prefixes: `regionsInRange`. A range of a column can be such a range as well,
+  and so can the part of an index that one writer or reader handles: `ExtractData.scanShard`.
 * The bounds in `content_stats`, for a range of values of any field: `Region.mayContain`.
 -/
 
@@ -75,6 +77,23 @@ def readRun (context : Context Expr) (metadata : IndexMetadata Expr) (schema : S
     (region : Region) : List IndexEntry :=
   (region.entries.dropWhile (hasSmallerKey context metadata schema key)).takeWhile (hasKey context metadata schema key)
 
+/-- The region files that a batch lookup reads, in tracking file order: those that can contain one of the keys.
+`previous` is the maximum ordering key of the preceding region file, which all following keys are greater than. -/
+def regionsForKeys (keys : List OrderingKey) (previous : Option OrderingKey) : List Region → List Region
+  | [] => []
+  | region :: regions =>
+    let max := region.tracked.maxOrderingKey
+    if keys.any fun key => keyLE key max && previous.all (keyLT · key) then
+      region :: regionsForKeys keys (some max) regions
+    else
+      regionsForKeys keys (some max) regions
+
+/-- The index entries that a lookup of several keys returns. It reads the tracking file and every region file once. -/
+def ExtractData.batchLookup (context : Context Expr) (metadata : IndexMetadata Expr) (data : ExtractData)
+    (keys : List OrderingKey) : List IndexEntry :=
+  scan (regionsForKeys keys none data.regions) fun entry =>
+    keys.any fun key => hasKey context metadata data.schema key entry
+
 /-! ## Ranges of ordering keys -/
 
 /-- A range of ordering keys. Bounds are inclusive and can be prefixes of a key. A missing bound is not checked. -/
@@ -101,6 +120,13 @@ def regionsInRange (range : KeyRange) (previous : Option OrderingKey) : List Reg
       regionsInRange range (some max) regions
     else
       region :: regionsInRange range (some max) regions
+
+/-- The index entries of one shard: `shardOf` assigns every ordering key to a shard, and `range` contains the keys of
+the shard. -/
+def ExtractData.scanShard {Shard : Type} [DecidableEq Shard] (context : Context Expr) (metadata : IndexMetadata Expr)
+    (data : ExtractData) (shardOf : OrderingKey → Shard) (range : Shard → KeyRange) (shard : Shard) : List IndexEntry :=
+  scan (regionsInRange (range shard) none data.regions) fun entry =>
+    (orderingKey? context metadata data.schema entry).any fun key => shardOf key = shard
 
 /-! ### Range filters on a column
 

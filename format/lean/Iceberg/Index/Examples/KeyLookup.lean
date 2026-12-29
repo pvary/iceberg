@@ -35,8 +35,10 @@ The example of `index-spec.md`, Appendix C, and proofs that it follows the speci
 * The files of the first extract can be deleted after it is dropped, but not before: `region1_referenced_before_drop`,
   `cleaned_reachable`. The index is still valid: `cleaned_valid`.
 * A lookup of `user_id = 55310` reads one region file and finds one row: `lookup_reads_region1`, `lookup_result`. A
-  lookup of a missing row finds nothing: `missing_row_after_last_region`, `missing_row_in_region`. Every lookup returns
-  exactly the matching rows: `lookups_are_exact`.
+  lookup of a missing row finds nothing: `missing_row_after_last_region`, `missing_row_in_region`.
+* A batch lookup reads a region file only once: `batch_lookup_reads_region1_once`. Two readers can split the index by
+  bucket: `readers_split_index`.
+* Every lookup returns exactly the matching rows: `lookups_are_exact`.
 
 The `(uuid)` part of file names is omitted. The specification does not list the rows of `region-00002.parquet`, so its
 first row is an arbitrary row that fits.
@@ -620,6 +622,29 @@ theorem missing_row_after_last_region :
 /-- A lookup of a missing key in the range of a region file reads the file and returns nothing. -/
 theorem missing_row_in_region :
     regionFor? data1.regions (key 200 1) = some region1 ∧ data1.lookup () metadata1 (key 200 1) = [] := ⟨rfl, rfl⟩
+
+/-- A batch lookup of two rows in the same region file and a missing row reads one region file. -/
+theorem batch_lookup_reads_region1_once :
+    let keys := [key 242 84721, key 250 1, key 240 55310]
+    regionsForKeys keys none data1.regions = [region1] ∧
+      data1.batchLookup () metadata1 keys = [entry 55310 dataFile0 92, entry 84721 dataFile0 14] := ⟨rfl, rfl⟩
+
+/-- Two readers split the index by bucket: the first one handles the buckets before `200`. -/
+def readerOf : OrderingKey → Nat
+  | .integral bucket :: _ => if bucket < 200 then 0 else 1
+  | _ => 1
+
+def readerRange : Nat → KeyRange
+  | 0 => { lower := none, upper := some [.integral 199] }
+  | _ => { lower := some [.integral 200], upper := none }
+
+/-- The first reader needs only the first region file. Each reader gets the index entries of its own buckets. -/
+theorem readers_split_index :
+    regionsInRange (readerRange 0) none data1.regions = [region1] ∧
+      data1.scanShard () metadata1 readerOf readerRange 0 = [entry 12094 dataFile1 3] ∧
+        data1.scanShard () metadata1 readerOf readerRange 1 =
+          [entry 55310 dataFile0 92, entry 84721 dataFile0 14, entry 20311 dataFile1 20, entry 3277 dataFile1 8] :=
+  ⟨rfl, rfl, rfl⟩
 
 open Classical in
 /-- Every lookup in the first extract returns exactly the live rows with the key. -/

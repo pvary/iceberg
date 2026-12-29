@@ -25,8 +25,9 @@ import Iceberg.Index.Proofs.Lookup
 A scan returns exactly the index entries of the live rows for which its filter is true, if it skips region files by:
 
 * `max_ordering_key`, for a range of ordering keys or key prefixes: `range_scan_exact`. The scan can stop at the first
-  region file that is above the range. A range of a column is such a range, if the first field of the ordering key is an
-  order preserving expression of the column: `column_range_is_key_range`.
+  region file that is above the range. Ranges can also split an index into shards that are loaded separately:
+  `shards_cover_index`. A range of a column is such a range, if the first field of the ordering key is an order
+  preserving expression of the column: `column_range_is_key_range`.
 * The bounds in `content_stats`, for a range of values of any field: `stats_scan_exact`, `column_stats_scan_exact`.
 -/
 
@@ -86,6 +87,40 @@ theorem range_scan_exact {Expr : Type} [ExpressionLanguage Expr] [LawfulExpressi
     (fun r hr key hk => (region_key_le_max wf read valid r hr key hk).2) fun r hr entry he hf => ?_)
   obtain ⟨key, hk, h⟩ := mem_of_mapM_left ((read_schema_and_keys read).2 r hr) he
   exact ⟨key, hk, in_range entry key (orderingKey_same_in_every_context wf reader context _ _ ▸ h) hf⟩
+
+/-- Shards together return exactly the index entries of all live rows, and every index entry is in one shard only. Each
+shard reads only the region files in its range.
+
+A shard can be the part of the index that one writer or reader handles. -/
+theorem shards_cover_index {Expr : Type} [ExpressionLanguage Expr] [LawfulExpressionLanguage Expr]
+    {context : Context Expr} {metadata : IndexMetadata Expr} {files : Files Expr} {extract : Extract}
+    {data : ExtractData} {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
+    (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
+    (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) {Shard : Type} [DecidableEq Shard]
+    (shardOf : OrderingKey → Shard) (range : Shard → KeyRange) {shards : List Shard} (distinct : shards.Nodup)
+    (assigned : ∀ region ∈ data.regions, ∀ key ∈ region.keys,
+      shardOf key ∈ shards ∧ (range (shardOf key)).Contains key) :
+    ∃ live, snapshot.liveRows.mapM (indexEntry? metadata data.schema) = some live ∧
+      (shards.flatMap (data.scanShard reader metadata shardOf range)).Perm live := by
+  obtain ⟨live, map, perm⟩ := indexes.complete
+  refine ⟨live, map, .trans ?_ perm⟩
+  let part (shard : Shard) (entry : IndexEntry) : Bool :=
+    (orderingKey? reader metadata data.schema entry).any fun key => shardOf key = shard
+  have scan_all (shard : Shard) :
+      data.scanShard reader metadata shardOf range shard = scan data.regions (part shard) := by
+    refine scan_of_skips (range_skips (range shard) _ _ none nofun valid.regions_disjoint
+      (fun r hr key hk => (region_key_le_max wf read valid r hr key hk).2) fun r hr entry he h => ?_)
+    obtain ⟨key, hk, same⟩ := entry_key wf read reader r hr entry he
+    have in_shard : shardOf key = shard := by simpa [same] using h
+    exact ⟨key, hk, in_shard ▸ (assigned r hr key hk).2⟩
+  rw [funext scan_all]
+  refine (split_perm distinct fun entry _ k k' h h' => ?_).trans (.of_eq (List.filter_eq_self.mpr fun entry mem => ?_))
+  · obtain ⟨key, same, h⟩ := (Option.any_eq_true _ _).mp h
+    simp only [part, same, Option.any_some, decide_eq_true_eq] at h h'
+    exact h.symm.trans h'
+  · obtain ⟨region, hr, he⟩ := List.mem_flatMap.mp mem
+    obtain ⟨key, hk, same⟩ := entry_key wf read reader region hr entry he
+    exact List.any_eq_true.mpr ⟨shardOf key, (assigned region hr key hk).1, by simp [part, same]⟩
 
 variable {Expr : Type} [ExpressionLanguage Expr]
 

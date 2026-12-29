@@ -27,6 +27,8 @@ import Iceberg.Index.Proofs.Values
   `same_key_same_region`.
 * A lookup returns exactly the index entries of the live rows with the key: `lookup_exact`. It is empty if there is no
   such row: `lookup_missing_row`.
+* A batch lookup returns the same as separate lookups, and reads every region file at most once:
+  `batch_lookup_same_as_lookups`, `batch_lookup_reads_each_file_once`.
 * A lookup can seek in a sorted region file, and stop at the first index entry that does not have the key:
   `sorted_region_file_read_in_one_run`.
 * The record counts in the tracking file add up to the number of live rows: `record_counts_add_up`.
@@ -97,9 +99,8 @@ theorem same_key_contiguous {schema : Schema} {region : Region} (valid : region.
   rw [← same] at after
   exact eq_of_keyLE after (ordered i j (by omega) (by omega) hij)
 
-variable [LawfulExpressionLanguage Expr]
-
-theorem region_key_le_max (wf : metadata.WellFormed) (read : readExtract context metadata files extract = some data)
+theorem region_key_le_max [LawfulExpressionLanguage Expr] (wf : metadata.WellFormed)
+    (read : readExtract context metadata files extract = some data)
     (valid : data.Valid context metadata extract) : ∀ region ∈ data.regions, ∀ key ∈ region.keys,
       compareKeys key key = some .eq ∧ keyLE key region.tracked.maxOrderingKey := by
   intro region hr key hk
@@ -110,7 +111,8 @@ theorem region_key_le_max (wf : metadata.WellFormed) (read : readExtract context
   exact ⟨self, keyLE_max region_valid hk self⟩
 
 /-- All index entries that share an ordering key are in the same region file. -/
-theorem same_key_same_region (wf : metadata.WellFormed) (read : readExtract context metadata files extract = some data)
+theorem same_key_same_region [LawfulExpressionLanguage Expr] (wf : metadata.WellFormed)
+    (read : readExtract context metadata files extract = some data)
     (valid : data.Valid context metadata extract) {i j : Nat} (hi : i < data.regions.length)
     (hj : j < data.regions.length) {key : OrderingKey} (ki : key ∈ data.regions[i].keys)
     (kj : key ∈ data.regions[j].keys) : i = j := by
@@ -146,43 +148,58 @@ theorem lookup_skips {filter : IndexEntry → Bool} {key : OrderingKey} : ∀ {r
       rw [bounded region (.head _) key (has_key region (.head _) entry he matching)] at too_small
       cases too_small
 
+/-- Every index entry of a region file has one of the keys of the file, for every reader. -/
+theorem entry_key (wf : metadata.WellFormed) (read : readExtract context metadata files extract = some data)
+    (reader : Context Expr) : ∀ region ∈ data.regions, ∀ entry ∈ region.entries,
+      ∃ k ∈ region.keys, orderingKey? reader metadata data.schema entry = some k := by
+  intro region hr entry he
+  rw [orderingKey_same_in_every_context wf reader context]
+  exact mem_of_mapM_left ((read_schema_and_keys read).2 region hr) he
+
+theorem hasKey_some {reader : Context Expr} {schema : Schema} {key : OrderingKey} {entry : IndexEntry}
+    (h : hasKey reader metadata schema key entry) : orderingKey? reader metadata schema entry = some key := by
+  obtain ⟨k, hk, eq⟩ := (Option.any_eq_true _ _).mp h
+  exact keyOrder.eq (beq_iff_eq.mp eq) ▸ hk
+
+theorem mem_keys_of_hasKey (wf : metadata.WellFormed) (read : readExtract context metadata files extract = some data)
+    (reader : Context Expr) {key : OrderingKey} : ∀ region ∈ data.regions, ∀ entry ∈ region.entries,
+      hasKey reader metadata data.schema key entry → key ∈ region.keys := by
+  intro region hr entry he h
+  obtain ⟨k, hk, same⟩ := entry_key wf read reader region hr entry he
+  exact Option.some.inj (same.symm.trans (hasKey_some h)) ▸ hk
+
+/-- A lookup returns the same index entries as reading all region files. -/
+theorem lookup_eq_scan [LawfulExpressionLanguage Expr] (wf : metadata.WellFormed)
+    (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
+    (reader : Context Expr) (key : OrderingKey) :
+    data.lookup reader metadata key = scan data.regions (hasKey reader metadata data.schema key) :=
+  scan_of_skips (lookup_skips valid.regions_disjoint
+    (fun r hr k hk => (region_key_le_max wf read valid r hr k hk).2) (mem_keys_of_hasKey wf read reader))
+
 open Classical in
 /-- A lookup returns exactly the index entries of the live rows with the key, including duplicates.
 
 The reader can use another engine or other function versions than the writer. -/
-theorem lookup_exact {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
+theorem lookup_exact [LawfulExpressionLanguage Expr] {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
     (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
     (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) (key : OrderingKey) :
     ∃ live, snapshot.liveRows.mapM (indexEntry? metadata data.schema) = some live ∧
       (data.lookup reader metadata key).Perm
         (live.filter fun entry => orderingKey? reader metadata data.schema entry = some key) := by
-  have key_of_entry {region : Region} (hr : region ∈ data.regions) {entry : IndexEntry} (he : entry ∈ region.entries) :
-      ∃ k ∈ region.keys, orderingKey? reader metadata data.schema entry = some k := by
-    rw [orderingKey_same_in_every_context wf reader context]
-    exact mem_of_mapM_left ((read_schema_and_keys read).2 region hr) he
-  have has_key {region : Region} (hr : region ∈ data.regions) {entry : IndexEntry} (he : entry ∈ region.entries) :
-      hasKey reader metadata data.schema key entry =
-        decide (orderingKey? reader metadata data.schema entry = some key) := by
-    obtain ⟨k, hk, h⟩ := key_of_entry hr he
-    have self := (region_key_le_max wf read valid region hr k hk).1
-    simp only [hasKey, h, Option.any_some, Option.some.injEq]
-    exact Bool.eq_iff_iff.mpr ⟨fun eq => decide_eq_true (keyOrder.eq (beq_iff_eq.mp eq)),
-      fun eq => beq_iff_eq.mpr (of_decide_eq_true eq ▸ self)⟩
-  have skips := lookup_skips (filter := hasKey reader metadata data.schema key) (key := key) valid.regions_disjoint
-    (fun r hr k hk => (region_key_le_max wf read valid r hr k hk).2) fun r hr entry he matching => by
-      obtain ⟨k, hk, h⟩ := key_of_entry hr he
-      rw [has_key hr he, decide_eq_true_iff, h] at matching
-      exact Option.some.inj matching ▸ hk
   obtain ⟨live, map, perm⟩ := indexes.complete
   refine ⟨live, map, ?_⟩
-  rw [ExtractData.lookup, scan_of_skips skips]
+  rw [lookup_eq_scan wf read valid]
   refine (List.Perm.of_eq (List.filter_congr fun entry mem => ?_)).trans (perm.filter _)
   obtain ⟨region, hr, he⟩ := List.mem_flatMap.mp mem
-  exact has_key hr he
+  refine Bool.eq_iff_iff.mpr ⟨fun h => decide_eq_true (hasKey_some h), fun h => ?_⟩
+  obtain ⟨k, hk, same⟩ := entry_key wf read reader region hr entry he
+  obtain rfl := Option.some.inj (same.symm.trans (of_decide_eq_true h))
+  simp [hasKey, same, (region_key_le_max wf read valid region hr _ hk).1]
 
 open Classical in
 /-- A lookup returns nothing exactly if no live row has the key. -/
-theorem lookup_missing_row {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
+theorem lookup_missing_row [LawfulExpressionLanguage Expr] {table : Table} {snapshot : Snapshot}
+    (wf : metadata.WellFormed)
     (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
     (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) (key : OrderingKey) :
     data.lookup reader metadata key = [] ↔
@@ -201,6 +218,130 @@ theorem lookup_missing_row {table : Table} {snapshot : Snapshot} (wf : metadata.
       obtain ⟨row, hr, he⟩ := mem_of_mapM_right map mem
       simpa using missing row hr entry he
     exact (none ▸ perm).eq_nil
+
+/-! ## Batch lookups -/
+
+theorem filter_or_perm {α : Type} {p q : α → Bool} : ∀ {l : List α}, (∀ a ∈ l, p a → q a = false) →
+    (l.filter p ++ l.filter q).Perm (l.filter fun a => p a || q a)
+  | [], _ => .nil
+  | a :: l, exclusive => by
+    have rest := filter_or_perm fun b hb => exclusive b (.tail _ hb)
+    cases hp : p a with
+    | true => simpa [hp, exclusive a (.head _) hp] using rest
+    | false =>
+      cases hq : q a with
+      | true => simpa [hp, hq] using List.perm_middle.trans (rest.cons a)
+      | false => simpa [hp, hq] using rest
+
+/-- Splitting a scan into parts returns the same elements, if no element is in two parts. -/
+theorem split_perm {α κ : Type} {part : κ → α → Bool} {l : List α} : ∀ {parts : List κ}, parts.Nodup →
+    (∀ a ∈ l, ∀ k k', part k a → part k' a → k = k') →
+      (parts.flatMap fun k => l.filter (part k)).Perm (l.filter fun a => parts.any (part · a))
+  | [], _, _ => by simp
+  | k :: parts, distinct, unique => by
+    obtain ⟨not_mem, distinct⟩ := List.nodup_cons.mp distinct
+    refine ((split_perm distinct unique).append_left _).trans ((filter_or_perm fun a ha hk => ?_).trans (.of_eq ?_))
+    · refine List.any_eq_false.mpr fun k' mem hk' => not_mem (unique a ha k k' hk hk' ▸ mem)
+    · simp
+
+/-- A batch lookup skips only region files that have none of the keys. -/
+theorem batch_skips {filter : IndexEntry → Bool} {keys : List OrderingKey} : ∀ (regions : List Region)
+    (previous : Option OrderingKey), (∀ p ∈ previous, ∀ r ∈ regions, ∀ key ∈ r.keys, keyLT p key) →
+    (regions.Pairwise fun a b => ∀ key ∈ b.keys, keyLT a.tracked.maxOrderingKey key) →
+    (∀ r ∈ regions, ∀ key ∈ r.keys, keyLE key r.tracked.maxOrderingKey) →
+    (∀ r ∈ regions, ∀ entry ∈ r.entries, filter entry → ∃ key ∈ keys, key ∈ r.keys) →
+    OnlySkips filter regions (regionsForKeys keys previous regions)
+  | [], _, _, _, _, _ => .nil
+  | region :: regions, previous, after_previous, disjoint, bounded, matching => by
+    have rest := batch_skips (keys := keys) regions (some region.tracked.maxOrderingKey)
+      (fun p hp r hr => Option.some.inj hp ▸ (List.pairwise_cons.mp disjoint).1 r hr)
+      (List.pairwise_cons.mp disjoint).2 (fun r hr => bounded r (.tail _ hr)) fun r hr => matching r (.tail _ hr)
+    simp only [regionsForKeys]
+    split
+    · exact .keep rest
+    · rename_i unneeded
+      refine .skip (fun entry he => Bool.eq_false_iff.mpr fun hf => unneeded ?_) rest
+      obtain ⟨key, mem, hk⟩ := matching region (.head _) entry he hf
+      refine List.any_eq_true.mpr ⟨key, mem, ?_⟩
+      rw [bounded region (.head _) key hk, Bool.true_and, Option.all_eq_true]
+      exact fun p hp => after_previous p hp region (.head _) key hk
+
+/-- A batch lookup returns the same index entries as looking up the keys one by one. -/
+theorem batch_lookup_same_as_lookups [LawfulExpressionLanguage Expr] (wf : metadata.WellFormed)
+    (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
+    (reader : Context Expr) {keys : List OrderingKey} (distinct : keys.Nodup) :
+    (data.batchLookup reader metadata keys).Perm (keys.flatMap (data.lookup reader metadata)) := by
+  have skips := batch_skips (keys := keys)
+    (filter := fun entry => keys.any fun key => hasKey reader metadata data.schema key entry) data.regions none nofun
+    valid.regions_disjoint (fun r hr k hk => (region_key_le_max wf read valid r hr k hk).2) fun r hr entry he h => by
+      obtain ⟨key, mem, h⟩ := List.any_eq_true.mp h
+      exact ⟨key, mem, mem_keys_of_hasKey wf read reader r hr entry he h⟩
+  rw [ExtractData.batchLookup, scan_of_skips skips, funext (lookup_eq_scan wf read valid reader)]
+  refine (split_perm (part := hasKey reader metadata data.schema) distinct fun entry _ k k' h h' => ?_).symm
+  exact Option.some.inj ((hasKey_some h).symm.trans (hasKey_some h'))
+
+theorem countP_lt {α : Type} {p q : α → Bool} {l : List α} (weaker : ∀ a, p a → q a) {a : α} (mem : a ∈ l)
+    (hq : q a) (hp : p a = false) : l.countP p + 1 ≤ l.countP q := by
+  induction l with
+  | nil => cases mem
+  | cons b l ih =>
+    rw [List.countP_cons, List.countP_cons]
+    rcases List.mem_cons.mp mem with rfl | mem
+    · have := List.countP_mono_left (l := l) fun x _ => weaker x
+      simp only [hq, hp, ite_true, Bool.false_eq_true, ite_false]; omega
+    · have := ih mem
+      have := weaker b
+      cases hb : p b <;> cases hb' : q b <;> simp_all <;> omega
+
+/-- A batch lookup reads at most one region file per key, and no region file twice. It never reads more than separate
+lookups, and less if several keys are in the same region file. -/
+theorem batch_lookup_reads_each_file_once (valid : data.Valid context metadata extract) (keys : List OrderingKey) :
+    (regionsForKeys keys none data.regions).Sublist data.regions ∧
+      (regionsForKeys keys none data.regions).length ≤ keys.length := by
+  have sublist : ∀ (regions : List Region) (previous : Option OrderingKey),
+      (regionsForKeys keys previous regions).Sublist regions := by
+    intro regions
+    induction regions with
+    | nil => exact fun _ => .slnil
+    | cons region regions ih =>
+      intro previous
+      simp only [regionsForKeys]
+      split
+      · exact (ih _).cons_cons _
+      · exact (ih _).cons _
+  -- Every region file that is read uses up a key, because the following region files need greater keys
+  have count : ∀ (regions : List Region) (previous : Option OrderingKey),
+      (∀ p ∈ previous, ∀ r ∈ regions, keyLT p r.tracked.maxOrderingKey) →
+      (regions.Pairwise fun a b => keyLT a.tracked.maxOrderingKey b.tracked.maxOrderingKey) →
+        (regionsForKeys keys previous regions).length ≤ keys.countP fun key => previous.all (keyLT · key) := by
+    intro regions
+    induction regions with
+    | nil => intros; simp [regionsForKeys]
+    | cons region regions ih =>
+      intro previous after ordered
+      obtain ⟨later, ordered⟩ := List.pairwise_cons.mp ordered
+      have rest := ih (some region.tracked.maxOrderingKey) (fun p hp r hr => Option.some.inj hp ▸ later r hr) ordered
+      have weaker (key : OrderingKey) (h : (some region.tracked.maxOrderingKey).all (keyLT · key)) :
+          previous.all (keyLT · key) := by
+        rw [Option.all_eq_true] at h ⊢
+        exact fun p hp => keyLT_iff.mpr
+          (keyOrder.trans (keyLT_iff.mp (after p hp region (.head _))) (keyLT_iff.mp (h _ rfl)))
+      simp only [regionsForKeys]
+      split
+      · rename_i needed
+        obtain ⟨key, mem, h⟩ := List.any_eq_true.mp needed
+        obtain ⟨le, above⟩ := Bool.and_eq_true_iff.mp h
+        have used : (some region.tracked.maxOrderingKey).all (keyLT · key) = false := by
+          cases lt : keyLT region.tracked.maxOrderingKey key with
+          | false => simpa using lt
+          | true => rw [not_keyLE_of_keyLT lt] at le; cases le
+        have := countP_lt weaker mem above used
+        rw [List.length_cons]; omega
+      · exact Nat.le_trans rest (List.countP_mono_left fun key _ => weaker key)
+  have ordered := valid.regions_disjoint.imp_of_mem
+    (S := fun a b => keyLT a.tracked.maxOrderingKey b.tracked.maxOrderingKey) fun _ hb h =>
+      h _ (List.mem_of_getLast? (valid.regions_valid _ hb).max_ordering_key)
+  exact ⟨sublist _ _, by simpa using count data.regions none nofun ordered⟩
 
 /-! ## Reading a sorted region file -/
 
@@ -243,7 +384,6 @@ theorem pairwise_of_keys {α : Type} {f : α → Option OrderingKey} {p : Orderi
     obtain ⟨kb, mem, h⟩ := mem_of_mapM_left hks hb
     exact ⟨k, kb, hk, h, later kb mem⟩
 
-omit [LawfulExpressionLanguage Expr] in
 /-- Because a region file is sorted, a lookup can seek to the first index entry that is not smaller, and stop at the
 first one that does not have the key. It finds the same index entries as reading the whole file. -/
 theorem sorted_region_file_read_in_one_run (wf : metadata.WellFormed)
@@ -269,7 +409,6 @@ theorem sorted_region_file_read_in_one_run (wf : metadata.WellFormed)
 
 /-! ## Counting rows -/
 
-omit [LawfulExpressionLanguage Expr] in
 /-- The record counts in the tracking file add up to the number of live rows. This is a cheap check for an extract that
 misses rows or has too many. -/
 theorem record_counts_add_up {table : Table} {snapshot : Snapshot}
