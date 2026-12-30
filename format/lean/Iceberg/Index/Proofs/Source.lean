@@ -26,6 +26,7 @@ import Iceberg.Index.Proofs.Evolution
 * The index stores the values of source fields as is, except that structs have only their mapped fields: `stored_same`.
   A null struct is stored as null: `null_found_as_null`.
 * A reader finds the value of every source field by ID, including fields nested in a struct: `source_field_found_by_id`.
+* The order of `identity-fields` has no meaning: `matchesSource_perm`, `indexEntry_perm`.
 * The same holds for fields nested in a list or map, which can have several values: `nested_values_found_by_id`.
 -/
 
@@ -509,6 +510,74 @@ theorem source_field_found_by_id (wf : metadata.WellFormed) (hs : schema ∈ met
   obtain ⟨other, ho, same⟩ := found_in_entry unique conforms _ v rfl schema.fields entry matching stored found
   obtain rfl := Option.some.inj (ho.symm.trans (find_of_nodup unique hi))
   exact same
+
+/-! ## The order of `identity-fields` -/
+
+mutual
+
+theorem storedValue_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
+    ∀ (column source : IcebergType) (v : Value), storedValue? ids' column source v = storedValue? ids column source v
+  | .struct columns, source, v => by
+    cases source <;> cases v <;> simp [storedValue?, storedFields_congr same columns]
+  | .list _ _ column, source, v => by
+    have element (source : IcebergType) : storedValue? ids' column source = storedValue? ids column source :=
+      funext (storedValue_congr same column source)
+    cases source <;> cases v <;> simp [storedValue?, element]
+  | .map _ key _ _ value, source, v => by
+    have same_key (source : IcebergType) : storedValue? ids' key source = storedValue? ids key source :=
+      funext (storedValue_congr same key source)
+    have same_value (source : IcebergType) : storedValue? ids' value source = storedValue? ids value source :=
+      funext (storedValue_congr same value source)
+    cases source <;> cases v <;> simp [storedValue?, same_key, same_value]
+  | .primitive _, _, _ | .variant, _, _ => by simp [storedValue?]
+
+theorem storedFields_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
+    ∀ (columns : List Field) (children : List (Field × Value)),
+      storedFields? ids' columns children = storedFields? ids columns children
+  | [], _ => by simp [storedFields?]
+  | ⟨_, _, _, type⟩ :: columns, children => by
+    simp only [storedFields?, same, storedValue_congr same type, storedFields_congr same columns]
+
+end
+
+mutual
+
+theorem storesType_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
+    ∀ column source : IcebergType, StoresType ids' column source = StoresType ids column source
+  | .struct columns, source => by cases source <;> simp [StoresType, storesFields_congr same columns]
+  | .list _ _ column, source => by cases source <;> simp [StoresType, same, storesType_congr same column]
+  | .map _ key _ _ value, source => by
+    cases source <;> simp [StoresType, same, storesType_congr same key, storesType_congr same value]
+  | .primitive _, source | .variant, source => by cases source <;> simp [StoresType]
+
+theorem storesFields_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
+    ∀ columns fields : List Field, StoresFields ids' columns fields = StoresFields ids columns fields
+  | [], _ => by simp [StoresFields]
+  | ⟨_, _, _, type⟩ :: columns, fields => by
+    simp only [StoresFields, sourceChild?, same, storesType_congr same type, storesFields_congr same columns]
+
+end
+
+theorem isMapped_perm {ids ids' : List IdentityField} (perm : ids'.Perm ids) : isMapped ids' = isMapped ids := by
+  funext sourceId columnId
+  rw [Bool.eq_iff_iff, isMapped_iff, isMapped_iff]
+  exact perm.mem_iff
+
+/-- The order of `identity-fields` does not change which source tables an extract schema matches. -/
+theorem matchesSource_perm {ids ids' : List IdentityField} (perm : ids'.Perm ids) (source schema : Schema) :
+    MatchesSource ids' source schema = MatchesSource ids source schema := by
+  have same := isMapped_perm perm
+  simp only [MatchesSource, sourceField?, StoresMetadataColumn, same, storesType_congr same]
+
+omit [ExpressionLanguage Expr] in
+/-- The order of `identity-fields` does not change index entries. -/
+theorem indexEntry_perm {metadata metadata' : IndexMetadata Expr}
+    (perm : metadata'.identityFields.Perm metadata.identityFields)
+    (unique : (metadata.identityFields.map (·.fieldId)).Nodup) (source schema : Schema) :
+    indexEntry? metadata' source schema = indexEntry? metadata source schema := by
+  have same := isMapped_perm perm
+  funext row
+  simp only [indexEntry?, sourceField?, same, storedValue_congr same, find_of_perm perm unique]
 
 /-! ## Finding fields in lists and maps -/
 

@@ -19,6 +19,7 @@ under the License.
 
 import Iceberg.Index.Proofs.Evolution
 import Iceberg.Index.Proofs.Lookup
+import Iceberg.Index.Proofs.Source
 
 /-!
 # Proofs: Commits
@@ -28,7 +29,7 @@ import Iceberg.Index.Proofs.Lookup
 * These changes keep an index valid, for every reader:
   * Deleting files that no extract references: `delete_keeps_valid`.
   * Writing files: `write_keeps_valid`.
-  * Committing new index metadata: `commit_keeps_valid`.
+  * Committing new index metadata, also for a snapshot that is no longer in the table: `commit_keeps_valid`.
   * Adding snapshots to the source table and expiring them: `table_change_keeps_valid`.
 * It follows that an index is valid in every state that it can reach, and that its lookups are exact: `reachable_valid`,
   `reachable_lookup_exact`.
@@ -57,9 +58,9 @@ def Superseded (base : Option Location) (state : IndexState Expr) : Prop :=
   state.current ≠ base ∧ ∀ location, base = some location → location ∈ state.committed
 
 /-- Names of metadata files are not reused, so a commit makes every base that was current before outdated. -/
-theorem commit_supersedes {writer : Context Expr} {table : Table} {state state' : IndexState Expr}
+theorem commit_supersedes {writer : Context Expr} {history : List Table} {state state' : IndexState Expr}
     {base base' : Option Location} {next : Location} {new : IndexMetadata Expr}
-    (commit : state.ValidCommit writer table base' next new) (swapped : state.swap base' next = some state')
+    (commit : state.ValidCommit writer history base' next new) (swapped : state.swap base' next = some state')
     (was_current : ∀ location, base = some location → location ∈ state.committed) : Superseded base state' := by
   obtain ⟨_, rfl⟩ := swap_some swapped
   exact ⟨fun same => commit.never_committed (was_current next same.symm), fun l h => .tail _ (was_current l h)⟩
@@ -196,9 +197,10 @@ Two index metadata files give the same meaning to index data if they agree on ev
 
 /-- Whether index data has the same meaning for a reader of `new` as for a reader of `old`. -/
 structure SameMeaning (context context' : Context Expr) (old new : IndexMetadata Expr) : Prop where
-  identity_fields : new.identityFields = old.identityFields
+  identity_fields : new.identityFields.Perm old.identityFields
+  identity_ids_unique : (old.identityFields.map (·.fieldId)).Nodup
   ordering_key : new.orderingKey = old.orderingKey
-  stats_ids : new.statsFields.map (·.fieldId) = old.statsFields.map (·.fieldId)
+  stats_ids : (new.statsFields.map (·.fieldId)).Perm (old.statsFields.map (·.fieldId))
   field_type : ∀ schema id, new.fieldType? schema id = old.fieldType? schema id
   field_value : ∀ schema entry id, fieldValue? context' new schema entry id = fieldValue? context old schema entry id
   /-- Only the type of bounds can be promoted. -/
@@ -237,12 +239,12 @@ theorem region_valid (same : SameMeaning context context' old new) {schema : Sch
   { valid with
     ordering_key_values_unchanged := fun field hf key pair hp => by
       rw [same.promoted_value, same.field_value]
-      have mem : field.fieldId ∈ old.statsFields.map (·.fieldId) := same.stats_ids ▸ List.mem_map_of_mem hf
+      have mem := same.stats_ids.mem_iff.mp (List.mem_map_of_mem hf)
       obtain ⟨field', hf', id⟩ := List.mem_map.mp mem
       have id : field'.fieldId = field.fieldId := id
       rw [← id]
       exact valid.ordering_key_values_unchanged field' hf' (by rw [id, ← same.ordering_key]; exact key) pair hp
-    stats_fields_exist := by rw [same.stats_ids]; exact valid.stats_fields_exist
+    stats_fields_exist := by simp only [same.stats_ids.mem_iff]; exact valid.stats_fields_exist
     stats_type := fun stats hs field hf type ht => by
       obtain ⟨old_type, h, widens⟩ := same.stats_type schema field.fieldId type ht
       exact widensTo_trans (valid.stats_type stats hs field hf old_type h) widens
@@ -259,13 +261,13 @@ theorem data_indexes (same : SameMeaning context context' old new) {table : Tabl
     {snapshot : Snapshot} {data : ExtractData} (indexes : data.Indexes table old extract snapshot) :
     data.Indexes table new extract snapshot :=
   { indexes with
-    schema_matches_source := by rw [same.identity_fields]; exact indexes.schema_matches_source
-    metadata_columns_not_null := by rw [same.identity_fields]; exact indexes.metadata_columns_not_null
+    schema_matches_source := by
+      simp only [matchesSource_perm same.identity_fields]; exact indexes.schema_matches_source
+    metadata_columns_not_null := by
+      simp only [same.identity_fields.mem_iff]; exact indexes.metadata_columns_not_null
     complete := by
       have entries : indexEntries? table new data.schema snapshot = indexEntries? table old data.schema snapshot := by
-        have entry (source : Schema) : indexEntry? new source data.schema = indexEntry? old source data.schema := by
-          funext row; simp only [indexEntry?, same.identity_fields]
-        simp only [indexEntries?, entry]
+        simp only [indexEntries?, indexEntry_perm same.identity_fields same.identity_ids_unique]
       rw [entries]; exact indexes.complete }
 
 theorem read_extract (same : SameMeaning context context' old new) {files : Files Expr} {extract : Extract}
@@ -279,9 +281,10 @@ end SameMeaning
 /-- Index data has the same meaning in every context, because the expressions of stats-only fields are pure. -/
 theorem sameMeaning_of_pure {metadata : IndexMetadata Expr} (wf : metadata.WellFormed)
     (context context' : Context Expr) : SameMeaning context context' metadata metadata where
-  identity_fields := rfl
+  identity_fields := .refl _
+  identity_ids_unique := wf.identity_field_ids_unique
   ordering_key := rfl
-  stats_ids := rfl
+  stats_ids := .refl _
   field_type _ _ := rfl
   field_value schema entry id := congrFun (fieldValue_same_in_every_context wf context' context schema entry) id
   stats_type _ _ type h := ⟨type, h, .inl rfl⟩
@@ -303,34 +306,39 @@ theorem readable_in_every_context {metadata : IndexMetadata Expr} (wf : metadata
   exact ⟨data, (same.read_extract rfl rfl).trans read, same.data_valid valid⟩
 
 omit [ExpressionLanguage Expr] in
-theorem evolved_stats_fields {old new : List (StatsField Expr)} (length : new.length = old.length)
-    (evolve : ∀ pair ∈ old.zip new, StatsFieldEvolvesTo pair.1 pair.2) :
-    new.map (·.fieldId) = old.map (·.fieldId) ∧ ∀ id,
-      (new.find? (·.fieldId == id)).map (·.expr) = (old.find? (·.fieldId == id)).map (·.expr) ∧
-        ∀ field ∈ new.find? (·.fieldId == id), ∃ old_field ∈ old.find? (·.fieldId == id),
-          old_field.dataType.WidensTo field.dataType := by
-  induction old generalizing new with
-  | nil => cases new <;> simp_all
-  | cons a old ih =>
-    cases new with
-    | nil => simp at length
-    | cons b new =>
-      have same_id : b.fieldId = a.fieldId := (evolve (a, b) (.head _)).same_id
-      have same_expr : b.expr = a.expr := (evolve (a, b) (.head _)).same_expr
-      have widens : a.dataType.WidensTo b.dataType := (evolve (a, b) (.head _)).data_type_widens
-      obtain ⟨ids, found⟩ := ih (by simpa using length) fun pair h => evolve pair (.tail _ h)
-      refine ⟨by simp [ids, same_id], fun id => ?_⟩
-      simp only [List.find?_cons, same_id]
-      cases a.fieldId == id with
-      | false => exact found id
-      | true => exact ⟨congrArg some same_expr, fun field h => ⟨a, rfl, Option.some.inj h ▸ widens⟩⟩
+theorem evolved_stats_fields {old new : List (StatsField Expr)} (unique : (new.map (·.fieldId)).Nodup)
+    (ids : (new.map (·.fieldId)).Perm (old.map (·.fieldId)))
+    (evolve : ∀ field ∈ old, ∀ evolved ∈ new, evolved.fieldId = field.fieldId → StatsFieldEvolvesTo field evolved)
+    (id : FieldId) :
+    (new.find? (·.fieldId == id)).map (·.expr) = (old.find? (·.fieldId == id)).map (·.expr) ∧
+      ∀ field ∈ new.find? (·.fieldId == id), ∃ old_field ∈ old.find? (·.fieldId == id),
+        old_field.dataType.WidensTo field.dataType := by
+  cases found : new.find? (·.fieldId == id) with
+  | some evolved =>
+    have mem := List.mem_of_find?_eq_some found
+    have same_id : evolved.fieldId = id := by simpa using List.find?_some found
+    obtain ⟨field, hf, same⟩ := List.mem_map.mp (ids.mem_iff.mp (List.mem_map_of_mem mem))
+    have evolves := evolve field hf evolved mem same.symm
+    have found_old : old.find? (·.fieldId == id) = some field :=
+      same_id ▸ same ▸ find_of_nodup (ids.nodup_iff.mp unique) hf
+    rw [found_old]
+    exact ⟨congrArg some evolves.same_expr,
+      fun _ h => ⟨field, rfl, Option.some.inj h ▸ evolves.data_type_widens⟩⟩
+  | none =>
+    have found_old : old.find? (·.fieldId == id) = none := List.find?_eq_none.mpr fun field hf same => by
+      obtain ⟨evolved, mem, same_id⟩ := List.mem_map.mp (ids.mem_iff.mpr (List.mem_map_of_mem hf))
+      exact List.find?_eq_none.mp found evolved mem (by simpa [same_id] using same)
+    rw [found_old]
+    exact ⟨rfl, nofun⟩
 
 /-- A valid update does not change the meaning of index data. -/
 theorem sameMeaning_of_update {old new : IndexMetadata Expr} {location : Location}
-    (update : ValidUpdate old new location) (context : Context Expr) : SameMeaning context context old new := by
-  obtain ⟨ids, evolved⟩ := evolved_stats_fields update.same_stats_field_count update.stats_fields_evolve
-  refine ⟨update.same_identity_fields, update.same_ordering_key, ids, fun schema id => ?_, fun schema entry id => ?_,
-    fun schema id type h => ?_⟩
+    (update : ValidUpdate old new location) (wf : new.WellFormed) (context : Context Expr) :
+    SameMeaning context context old new := by
+  have evolved := evolved_stats_fields wf.stats_field_ids_unique update.same_stats_field_ids update.stats_fields_evolve
+  have identity_ids_unique := (update.same_identity_fields.map (·.fieldId)).nodup_iff.mp wf.identity_field_ids_unique
+  refine ⟨update.same_identity_fields, identity_ids_unique, update.same_ordering_key, update.same_stats_field_ids,
+    fun schema id => ?_, fun schema entry id => ?_, fun schema id type h => ?_⟩
   case refine_3 =>
     obtain ⟨same_expr, widens⟩ := evolved id
     simp only [IndexMetadata.statsType?, IndexMetadata.statsField?] at h ⊢
@@ -358,7 +366,7 @@ theorem kept_extract_correct {old new : IndexMetadata Expr} {location : Location
     (correct : extract.Correct context table old files snapshot) :
     extract.Correct context table new files snapshot := by
   obtain ⟨data, read, valid, indexes⟩ := correct
-  have same := sameMeaning_of_update update context
+  have same := sameMeaning_of_update update wf context
   have schema : new.schema? extract.extractSchemaId = old.schema? extract.extractSchemaId := by
     have found := (readExtract_some read).1
     have id : data.schema.schemaId = extract.extractSchemaId := by simpa using List.find?_some found
@@ -369,25 +377,43 @@ theorem kept_extract_correct {old new : IndexMetadata Expr} {location : Location
 
 /-! ## Commits -/
 
-/-- A valid commit keeps an index valid, for every reader. -/
-theorem commit_keeps_valid {writer : Context Expr} {table : Table} {state state' : IndexState Expr}
-    {base : Option Location} {next : Location} {new : IndexMetadata Expr}
-    (snapshot_ids_unique : (table.snapshots.map (·.snapshotId)).Nodup)
-    (commit : state.ValidCommit writer table base next new) (swapped : state.swap base next = some state')
+/-- An extract is correct for every version of the table that has its snapshot, because snapshots do not change. -/
+theorem correct_in_other_version {context : Context Expr} {table table' : Table} {metadata : IndexMetadata Expr}
+    {files : Files Expr} {snapshot : Snapshot} {extract : Extract}
+    (same : table'.schemaOf? snapshot = table.schemaOf? snapshot)
+    (correct : extract.Correct context table metadata files snapshot) :
+    extract.Correct context table' metadata files snapshot := by
+  obtain ⟨data, read, valid, indexes⟩ := correct
+  have entries : indexEntries? table' metadata data.schema snapshot =
+      indexEntries? table metadata data.schema snapshot := by simp only [indexEntries?, same]
+  exact ⟨data, read, valid, { indexes with
+    schema_matches_source := same ▸ indexes.schema_matches_source
+    complete := entries ▸ indexes.complete }⟩
+
+/-- Whether the snapshots of a table are the same in all earlier versions that have them. -/
+def SnapshotsUnchanged (history : List Table) (table : Table) : Prop :=
+  ∀ past ∈ history, ∀ old ∈ past.snapshots, ∀ snapshot ∈ table.snapshots, old.snapshotId = snapshot.snapshotId →
+    old = snapshot ∧ table.schemaOf? snapshot = past.schemaOf? snapshot
+
+/-- A valid commit keeps an index valid, for every reader. A new extract can be for a snapshot that expired. -/
+theorem commit_keeps_valid {writer : Context Expr} {history : List Table} {table : Table}
+    {state state' : IndexState Expr} {base : Option Location} {next : Location} {new : IndexMetadata Expr}
+    (table_in_history : table ∈ history) (unchanged : SnapshotsUnchanged history table)
+    (commit : state.ValidCommit writer history base next new) (swapped : state.swap base next = some state')
     (context : Context Expr) (valid : state.Valid context table) : state'.Valid context table := by
   obtain ⟨current, rfl⟩ := swap_some swapped
   intro location h
   obtain rfl := Option.some.inj h
-  refine ⟨new, commit.written, commit.well_formed, commit.indexes_table, fun extract mem => ?_⟩
+  refine ⟨new, commit.written, commit.well_formed, commit.indexes_table table table_in_history, fun extract mem => ?_⟩
   refine ⟨readable_in_every_context commit.well_formed _ _ (commit.extracts_readable extract mem), ?_⟩
   intro snapshot hs id
-  have correct_if_new {schemas : List Schema} (added : state.ValidNewExtract writer table schemas new extract) :
+  have correct_if_new {schemas : List Schema} (added : state.ValidNewExtract writer history schemas new extract) :
       extract.Correct context table new state.files snapshot := by
-    obtain ⟨snapshot', hs', correct⟩ := added.correct
-    have id' : snapshot'.snapshotId = extract.sourceTableSnapshotId := by
+    obtain ⟨past, hp, old, ho, correct⟩ := added.correct
+    have id' : old.snapshotId = extract.sourceTableSnapshotId := by
       obtain ⟨_, _, _, indexes⟩ := correct; exact indexes.snapshot_id
-    rw [eq_of_nodup_map snapshot_ids_unique hs hs' (id.trans id'.symm)]
-    exact correct_in_every_context commit.well_formed _ _ correct
+    obtain ⟨rfl, same⟩ := unchanged past hp old ho snapshot hs (id'.trans id.symm)
+    exact correct_in_other_version same (correct_in_every_context commit.well_formed _ _ correct)
   cases base with
   | none => exact correct_if_new ((commit.create rfl).2 extract mem)
   | some location =>
@@ -412,12 +438,7 @@ theorem table_change_keeps_valid (context : Context Expr) (system : System Expr)
   refine ⟨metadata, file, wf, uuid.trans change.same_table_uuid.symm, fun extract mem => ?_⟩
   refine ⟨(extracts extract mem).1, fun snapshot hs id => ?_⟩
   rcases change.snapshots_unchanged snapshot hs with ⟨old, same⟩ | new_id
-  · obtain ⟨data, read, data_valid, indexes⟩ := (extracts extract mem).2 snapshot old id
-    have entries : indexEntries? new metadata data.schema snapshot =
-        indexEntries? system.table metadata data.schema snapshot := by simp only [indexEntries?, same]
-    exact ⟨data, read, data_valid, { indexes with
-      schema_matches_source := same ▸ indexes.schema_matches_source
-      complete := entries ▸ indexes.complete }⟩
+  · exact correct_in_other_version same ((extracts extract mem).2 snapshot old id)
   · have current_metadata : metadata ∈ system.index.currentMetadata? := by
       simp [IndexState.currentMetadata?, current, file]
     exact absurd (id ▸ known metadata current_metadata extract mem) new_id
@@ -448,7 +469,8 @@ theorem currentMetadata_delete {state : IndexState Expr} {location : Location}
 /-- What holds in every reachable state. The index is valid for every reader. -/
 structure System.Invariant (system : System Expr) : Prop where
   snapshot_ids_unique : (system.table.snapshots.map (·.snapshotId)).Nodup
-  snapshot_ids_known : ∀ snapshot ∈ system.table.snapshots, snapshot.snapshotId ∈ system.snapshotIds
+  table_in_history : system.table ∈ system.history
+  snapshots_unchanged : SnapshotsUnchanged system.history system.table
   files_written : ∀ location, (system.index.files location).isSome → location ∈ system.index.written
   current_exists : system.index.current.isSome → system.index.currentMetadata?.isSome
   current_well_formed : ∀ metadata ∈ system.index.currentMetadata?, metadata.WellFormed
@@ -463,12 +485,13 @@ theorem new_location_is_empty {system : System Expr} (invariant : system.Invaria
   | some _ => exact absurd (invariant.files_written location (by simp [h])) unused
 
 theorem index_step_keeps_invariant {system : System Expr} {index : IndexState Expr} (invariant : system.Invariant)
-    (step : IndexState.Step system.table system.index index) : ({ system with index } : System Expr).Invariant := by
+    (step : IndexState.Step system.history system.index index) : ({ system with index } : System Expr).Invariant := by
   cases step with
   | write _ location file unused =>
     have new := new_location_is_empty invariant unused
     have current := currentMetadata_write file new invariant.current_exists
-    refine ⟨invariant.snapshot_ids_unique, invariant.snapshot_ids_known, fun l h => ?_, ?_, ?_, ?_, fun context =>
+    refine ⟨invariant.snapshot_ids_unique, invariant.table_in_history, invariant.snapshots_unchanged,
+      fun l h => ?_, ?_, ?_, ?_, fun context =>
       write_keeps_valid context _ _ location file new (invariant.valid context)⟩
     · by_cases same : l = location
       · exact same ▸ .head _
@@ -478,19 +501,21 @@ theorem index_step_keeps_invariant {system : System Expr} {index : IndexState Ex
     · exact current ▸ invariant.extracts_known
   | commit writer _ _ base next new commit swapped =>
     have next_valid := fun context =>
-      commit_keeps_valid invariant.snapshot_ids_unique commit swapped context (invariant.valid context)
+      commit_keeps_valid invariant.table_in_history invariant.snapshots_unchanged commit swapped context
+        (invariant.valid context)
     obtain ⟨base_is_current, rfl⟩ := swap_some swapped
-    refine ⟨invariant.snapshot_ids_unique, invariant.snapshot_ids_known, invariant.files_written, fun _ => ?_,
+    refine ⟨invariant.snapshot_ids_unique, invariant.table_in_history, invariant.snapshots_unchanged,
+      invariant.files_written, fun _ => ?_,
       fun metadata hm => ?_, fun metadata hm extract he => ?_, next_valid⟩
     · exact Option.isSome_iff_exists.mpr ⟨new, commit.written⟩
     · exact Option.some.inj (commit.written.symm.trans hm) ▸ commit.well_formed
     obtain rfl := Option.some.inj (commit.written.symm.trans hm)
     refine ⟨?_, List.mem_append_left _ (List.mem_map_of_mem he)⟩
     have known_if_new {schemas : List Schema}
-        (added : system.index.ValidNewExtract writer system.table schemas new extract) :
+        (added : system.index.ValidNewExtract writer system.history schemas new extract) :
         extract.sourceTableSnapshotId ∈ system.snapshotIds := by
-      obtain ⟨snapshot, hs, _, _, _, indexes⟩ := added.correct
-      exact indexes.snapshot_id ▸ invariant.snapshot_ids_known snapshot hs
+      obtain ⟨past, hp, snapshot, hs, _, _, _, indexes⟩ := added.correct
+      exact indexes.snapshot_id ▸ List.mem_flatMap.mpr ⟨past, hp, List.mem_map_of_mem hs⟩
     cases base with
     | none => exact known_if_new ((commit.create rfl).2 extract he)
     | some location =>
@@ -501,7 +526,8 @@ theorem index_step_keeps_invariant {system : System Expr} {index : IndexState Ex
       · exact known_if_new (added extract he was_there)
   | delete _ location unreferenced =>
     have current := currentMetadata_delete unreferenced
-    refine ⟨invariant.snapshot_ids_unique, invariant.snapshot_ids_known, fun l h => invariant.files_written l ?_,
+    refine ⟨invariant.snapshot_ids_unique, invariant.table_in_history, invariant.snapshots_unchanged,
+      fun l h => invariant.files_written l ?_,
       ?_, ?_, ?_, fun context => delete_keeps_valid context _ _ location unreferenced (invariant.valid context)⟩
     · by_cases same : l = location
       · simp [IndexState.delete, same] at h
@@ -513,18 +539,27 @@ theorem index_step_keeps_invariant {system : System Expr} {index : IndexState Ex
 theorem reachable_invariant {system : System Expr} (reachable : System.Reachable system) : system.Invariant := by
   induction reachable with
   | initial table unique =>
-    exact ⟨unique, fun snapshot h => List.mem_map_of_mem h, nofun, nofun, nofun, nofun, fun _ _ h => nomatch h⟩
+    refine ⟨unique, .head _, fun past hp old ho snapshot hs id => ?_, nofun, nofun, nofun, nofun,
+      fun _ _ h => nomatch h⟩
+    obtain rfl := List.mem_singleton.mp hp
+    exact ⟨eq_of_nodup_map unique ho hs id, rfl⟩
   | @step system _ _ step invariant =>
     cases step with
     | index index step => exact index_step_keeps_invariant invariant step
     | table table change =>
-      exact ⟨change.snapshot_ids_unique,
-        fun snapshot h => List.mem_append_left _ (List.mem_map_of_mem h),
-        invariant.files_written, invariant.current_exists, invariant.current_well_formed,
-        fun metadata hm extract he => (invariant.extracts_known metadata hm extract he).imp_left
-          (List.mem_append_right _),
+      refine ⟨change.snapshot_ids_unique, .head _, fun past hp old ho snapshot hs id => ?_, invariant.files_written,
+        invariant.current_exists, invariant.current_well_formed,
+        fun metadata hm extract he => (invariant.extracts_known metadata hm extract he).imp_left fun known => ?_,
         fun context => table_change_keeps_valid context system table change (invariant.valid context)
           fun metadata hm extract he => (invariant.extracts_known metadata hm extract he).1⟩
+      · rcases List.mem_cons.mp hp with rfl | hp
+        · exact ⟨eq_of_nodup_map change.snapshot_ids_unique ho hs id, rfl⟩
+        · rcases change.snapshots_unchanged snapshot hs with ⟨was_there, same⟩ | new_id
+          · obtain ⟨rfl, same'⟩ := invariant.snapshots_unchanged past hp old ho snapshot was_there id
+            exact ⟨rfl, same.trans same'⟩
+          · exact absurd (List.mem_flatMap.mpr ⟨past, hp, id ▸ List.mem_map_of_mem ho⟩) new_id
+      · obtain ⟨past, hp, mem⟩ := List.mem_flatMap.mp known
+        exact List.mem_flatMap.mpr ⟨past, .tail _ hp, mem⟩
 
 /-- No sequence of valid commits, file deletions, and table changes makes an index invalid. In every reachable state,
 every extract is a correct index of its snapshot, for every reader. -/

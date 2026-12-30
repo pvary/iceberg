@@ -33,8 +33,9 @@ The example of `index-spec.md`, Appendix C, and proofs that it follows the speci
 * Both extracts are correct indexes of their snapshots: `extract1_correct`, `extract2_correct`.
 * The writer of `Writer.lean` creates exactly the files of the first extract: `writer_creates_extract1`. The conditions
   for it hold: `choices1_valid`, `snapshot1_indexable`.
-* The index can be created, refreshed, and reduced to its second extract by valid commits, while snapshots are added to
-  the table and expire: `created_reachable`, `refreshed_reachable`, `dropped_reachable`. A stale commit is rejected:
+* The index can be created, also if its snapshot expires before the commit: `created_reachable`,
+  `created_after_expiration_reachable`. It can be refreshed, and reduced to its second extract, while snapshots are
+  added to the table and expire: `refreshed_reachable`, `dropped_reachable`. A stale commit is rejected:
   `refreshed_rejects_stale_commit`.
 * The files of the first extract can be deleted after it is dropped, but not before: `region1_referenced_before_drop`,
   `cleaned_reachable`. The index is still valid: `cleaned_valid`.
@@ -500,11 +501,13 @@ theorem definition_unchanged (old new : IndexMetadata Expr) (location : Location
     (log : new.metadataLog = old.metadataLog ++ [old.logEntry location]) : ValidUpdate old new location := by
   rw [old_eq, new_eq] at *
   constructor
+  case same_identity_fields => exact .refl _
+  case same_stats_field_ids => exact .refl _
   case stats_fields_evolve =>
-    intro pair h
-    simp only [metadata, List.zip_cons_cons, List.zip_nil_right, List.mem_singleton] at h
-    subst h
-    exact ⟨rfl, rfl, rfl, .inl rfl⟩
+    intro field hf evolved he _
+    simp only [metadata, List.mem_singleton] at hf he
+    subst hf he
+    exact ⟨rfl, rfl, .inl rfl⟩
   case schemas_appended => exact ⟨[extractSchema], [], rfl, .refl _, by simp⟩
   case referenced_schemas_kept => intro schema h _; exact h
   case extracts_unchanged => exact extracts_unchanged
@@ -524,15 +527,32 @@ theorem drop_valid : ValidUpdate metadata2 metadata3 metadataPath2 :=
 theorem extract1_correct_when_created : extract1.Correct () (events [snapshot1]) metadata1 built.files snapshot1 :=
   extract1_correct _ _ _ _ _ rfl
 
-theorem create_valid : IndexState.ValidCommit () (events [snapshot1]) built none metadataPath1 metadata1 := by
-  refine ⟨rfl, by decide, metadata1_wellFormed, rfl, ?_, nofun, fun _ => ⟨rfl, ?_⟩, nofun⟩ <;> intro extract h <;>
+/-- The table versions of the example: every version has the snapshots that are not expired. -/
+def history1 : List Table := [events [snapshot1]]
+
+def history2 : List Table := events [snapshot1, snapshot2] :: history1
+
+def history3 : List Table := events [snapshot2] :: history2
+
+theorem same_table {snapshots : List (List Snapshot)} :
+    ∀ table ∈ snapshots.map events, "fb072c92-a02b-11e9-ae9c-1bb7bc9eca94" = table.tableUuid := by
+  intro table h
+  obtain ⟨_, _, rfl⟩ := List.mem_map.mp h
+  rfl
+
+/-- The index can be created for every history of the table that has the first snapshot. -/
+theorem create_valid {history : List Table} (had_snapshot1 : events [snapshot1] ∈ history)
+    (uuid : ∀ table ∈ history, metadata1.tableUuid = table.tableUuid) :
+    IndexState.ValidCommit () history built none metadataPath1 metadata1 := by
+  refine ⟨rfl, by decide, metadata1_wellFormed, uuid, ?_, nofun, fun _ => ⟨rfl, ?_⟩, nofun⟩ <;> intro extract h <;>
     obtain rfl := List.mem_singleton.mp h
   · exact ⟨data1, rfl, data1_valid _ _ _⟩
-  · exact ⟨⟨snapshot1, .head _, extract1_correct_when_created⟩, by simp⟩
+  · exact ⟨⟨_, had_snapshot1, snapshot1, .head _, extract1_correct_when_created⟩, by simp⟩
 
-theorem refresh_commit_valid : IndexState.ValidCommit () (events [snapshot1, snapshot2]) maintained (some metadataPath1)
-    metadataPath2 metadata2 := by
-  refine ⟨rfl, by decide, metadata2_wellFormed, rfl, ?_, ?_, nofun, fun location h => ?_⟩
+theorem refresh_commit_valid : IndexState.ValidCommit () history2 maintained (some metadataPath1) metadataPath2
+    metadata2 := by
+  refine ⟨rfl, by decide, metadata2_wellFormed, same_table (snapshots := [[snapshot1, snapshot2], [snapshot1]]), ?_, ?_,
+    nofun, fun location h => ?_⟩
   · intro extract h
     simp only [metadata2, metadata, List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl
@@ -548,11 +568,12 @@ theorem refresh_commit_valid : IndexState.ValidCommit () (events [snapshot1, sna
     simp only [metadata2, metadata, List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl
     · exact absurd (List.mem_singleton.mpr rfl) new
-    · exact ⟨⟨snapshot2, .tail _ (.head _), extract2_correct _ _ _ _ _ rfl⟩, fun h => absurd (by decide) h⟩
+    · exact ⟨⟨_, .head _, snapshot2, .tail _ (.head _), extract2_correct _ _ _ _ _ rfl⟩, fun h => absurd (by decide) h⟩
 
 theorem drop_commit_valid :
-    IndexState.ValidCommit () (events [snapshot2]) reduced (some metadataPath2) metadataPath3 metadata3 := by
-  refine ⟨rfl, by decide, metadata3_wellFormed, rfl, ?_, ?_, nofun, fun location h => ?_⟩
+    IndexState.ValidCommit () history3 reduced (some metadataPath2) metadataPath3 metadata3 := by
+  refine ⟨rfl, by decide, metadata3_wellFormed,
+    same_table (snapshots := [[snapshot2], [snapshot1, snapshot2], [snapshot1]]), ?_, ?_, nofun, fun location h => ?_⟩
   · intro extract h
     obtain rfl := List.mem_singleton.mp h
     exact ⟨data2, rfl, data2_valid _ _ _⟩
@@ -568,19 +589,28 @@ theorem drop_commit_valid :
 
 The table starts with the first snapshot. New data adds the second snapshot, and later the first snapshot expires. -/
 
-def id1 : Int := snapshot1.snapshotId
-
-def id2 : Int := snapshot2.snapshotId
-
 /-- The index is created while the table has only the first snapshot. -/
-theorem created_reachable : System.Reachable ⟨events [snapshot1], [id1], created⟩ := by
+theorem created_reachable : System.Reachable ⟨events [snapshot1], history1, created⟩ := by
   refine .step (.step (.step (.step (.step (.initial (events [snapshot1]) (by decide))
     (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.write _ _ _ ?_)))
-    (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.commit () _ _ none metadataPath1 metadata1 create_valid rfl))
+    (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.commit () _ _ none metadataPath1 metadata1
+      (create_valid (.head _) (same_table (snapshots := [[snapshot1]]))) rfl))
+  all_goals decide
+
+/-- The index can also be created if the first snapshot is replaced and expires after the writer read it. The extract is
+for a snapshot that is no longer in the table, so no reader uses it. -/
+theorem created_after_expiration_reachable :
+    System.Reachable ⟨events [snapshot2], [events [snapshot2], events [snapshot1]], created⟩ := by
+  refine .step (.step (.step (.step (.step (.step (.initial (events [snapshot1]) (by decide))
+    (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.write _ _ _ ?_)))
+    (.index _ _ (.write _ _ _ ?_))) (.table _ (events [snapshot2]) ⟨rfl, by decide, fun snapshot h => ?_⟩))
+    (.index _ _ (.commit () _ _ none metadataPath1 metadata1
+      (create_valid (.tail _ (.head _)) (same_table (snapshots := [[snapshot2], [snapshot1]]))) rfl))
+  case refine_5 => obtain rfl := List.mem_singleton.mp h; exact .inr (by decide)
   all_goals decide
 
 /-- New data is added to the table. The index lags behind, but its extract is still valid. -/
-theorem appended_reachable : System.Reachable ⟨events [snapshot1, snapshot2], [id1, id2, id1], created⟩ := by
+theorem appended_reachable : System.Reachable ⟨events [snapshot1, snapshot2], history2, created⟩ := by
   refine .step created_reachable (.table _ (events [snapshot1, snapshot2]) ⟨rfl, by decide, fun snapshot h => ?_⟩)
   simp only [events, List.mem_cons, List.not_mem_nil, or_false] at h
   rcases h with rfl | rfl
@@ -588,20 +618,20 @@ theorem appended_reachable : System.Reachable ⟨events [snapshot1, snapshot2], 
   · exact .inr (by decide)
 
 /-- The index can be refreshed with the second extract, while the first one is kept. -/
-theorem refreshed_reachable : System.Reachable ⟨events [snapshot1, snapshot2], [id1, id2, id1], refreshed⟩ := by
+theorem refreshed_reachable : System.Reachable ⟨events [snapshot1, snapshot2], history2, refreshed⟩ := by
   refine .step (.step (.step (.step appended_reachable
     (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.write _ _ _ ?_))) (.index _ _ (.write _ _ _ ?_)))
     (.index _ _ (.commit () _ _ (some metadataPath1) metadataPath2 metadata2 refresh_commit_valid rfl))
   all_goals decide
 
 /-- The first snapshot can expire while the index still has its extract. -/
-theorem expired_reachable : System.Reachable ⟨events [snapshot2], [id2, id1, id2, id1], refreshed⟩ := by
+theorem expired_reachable : System.Reachable ⟨events [snapshot2], history3, refreshed⟩ := by
   refine .step refreshed_reachable (.table _ (events [snapshot2]) ⟨rfl, by decide, fun snapshot h => ?_⟩)
   obtain rfl := List.mem_singleton.mp h
   exact .inl ⟨.tail _ (.head _), rfl⟩
 
 /-- The first extract can be dropped. -/
-theorem dropped_reachable : System.Reachable ⟨events [snapshot2], [id2, id1, id2, id1], dropped⟩ :=
+theorem dropped_reachable : System.Reachable ⟨events [snapshot2], history3, dropped⟩ :=
   .step (.step expired_reachable (.index _ _ (.write _ _ _ (by decide))))
     (.index _ _ (.commit () _ _ (some metadataPath2) metadataPath3 metadata3 drop_commit_valid rfl))
 
@@ -637,7 +667,7 @@ theorem not_referenced_by_extract2 (state : IndexState Expr) (location : Locatio
     · exact not_region2 h
 
 /-- The files that only the first extract referenced can be deleted after it is dropped. -/
-theorem cleaned_reachable : System.Reachable ⟨events [snapshot2], [id2, id1, id2, id1], cleaned⟩ :=
+theorem cleaned_reachable : System.Reachable ⟨events [snapshot2], history3, cleaned⟩ :=
   .step
     (.step dropped_reachable
       (.index _ _ (.delete _ _ (not_referenced_by_extract2 _ _ rfl rfl rfl (by decide)))))

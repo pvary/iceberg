@@ -196,9 +196,8 @@ end
 /-- Extract schema evolution. -/
 def SchemaEvolvesTo (old new : Schema) : Prop := FieldsEvolveTo old.fields new.fields
 
-/-- Whether a stats-only field can evolve to a field of a later index metadata file. -/
+/-- Whether a stats-only field can evolve to the field with the same ID in a later index metadata file. -/
 structure StatsFieldEvolvesTo {Expr : Type} (old new : StatsField Expr) : Prop where
-  same_id : new.fieldId = old.fieldId
   same_type : new.type = old.type
   same_expr : new.expr = old.expr
   data_type_widens : old.dataType.WidensTo new.dataType
@@ -626,14 +625,16 @@ end IndexMetadata
 
 /-- The rules for replacing the index metadata file at `location` with a new one. -/
 structure ValidUpdate {Expr : Type} (old new : IndexMetadata Expr) (location : Location) : Prop where
-  -- The index definition is fixed
+  -- The index definition is fixed. The order of `identity-fields` and `stats-fields` is not part of it, because their
+  -- entries are found by ID
   same_index_uuid : new.indexUuid = old.indexUuid
   same_table_uuid : new.tableUuid = old.tableUuid
   same_index_type : new.indexType = old.indexType
-  same_identity_fields : new.identityFields = old.identityFields
+  same_identity_fields : new.identityFields.Perm old.identityFields
   same_ordering_key : new.orderingKey = old.orderingKey
-  same_stats_field_count : new.statsFields.length = old.statsFields.length
-  stats_fields_evolve : ∀ pair ∈ old.statsFields.zip new.statsFields, StatsFieldEvolvesTo pair.1 pair.2
+  same_stats_field_ids : (new.statsFields.map (·.fieldId)).Perm (old.statsFields.map (·.fieldId))
+  stats_fields_evolve : ∀ field ∈ old.statsFields, ∀ evolved ∈ new.statsFields, evolved.fieldId = field.fieldId →
+    StatsFieldEvolvesTo field evolved
 
   -- Extract schemas are appended, and can be removed when no extract references them
   schemas_appended : ∃ kept added, new.schemas = kept ++ added ∧ kept.Sublist old.schemas ∧
@@ -702,50 +703,53 @@ def Referenced (state : IndexState Expr) (location : Location) : Prop :=
 variable [ExpressionLanguage Expr]
 
 /-- The rules for an extract that a commit adds. `oldSchemas` are the extract schemas before the commit. -/
-structure ValidNewExtract (context : Context Expr) (table : Table) (state : IndexState Expr)
+structure ValidNewExtract (context : Context Expr) (history : List Table) (state : IndexState Expr)
     (oldSchemas : List Schema) (metadata : IndexMetadata Expr) (extract : Extract) : Prop where
-  correct : ∃ snapshot ∈ table.snapshots, extract.Correct context table metadata state.files snapshot
+  /-- The snapshot can expire before the commit, because the index is committed independently of its source table. -/
+  correct : ∃ table ∈ history, ∃ snapshot ∈ table.snapshots,
+    extract.Correct context table metadata state.files snapshot
   /-- An extract schema is added only if no existing one matches the source table schema. -/
   schema_reused : extract.extractSchemaId ∉ oldSchemas.map (·.schemaId) →
-    ∀ snapshot ∈ table.snapshots, snapshot.snapshotId = extract.sourceTableSnapshotId →
+    ∀ table ∈ history, ∀ snapshot ∈ table.snapshots, snapshot.snapshotId = extract.sourceTableSnapshotId →
       ∀ source ∈ table.schemaOf? snapshot, ∀ schema ∈ oldSchemas,
         ¬ MatchesSource metadata.identityFields source schema
 
-/-- The rules for the metadata file at `next` when a commit replaces `base` with it. -/
-structure ValidCommit (context : Context Expr) (table : Table) (state : IndexState Expr) (base : Option Location)
+/-- The rules for the metadata file at `next` when a commit replaces `base` with it. `history` are the versions of the
+source table until the commit. -/
+structure ValidCommit (context : Context Expr) (history : List Table) (state : IndexState Expr) (base : Option Location)
     (next : Location) (new : IndexMetadata Expr) : Prop where
   written : state.files.metadata? next = some new
   never_committed : next ∉ state.committed
   well_formed : new.WellFormed
-  indexes_table : new.tableUuid = table.tableUuid
+  indexes_table : ∀ table ∈ history, new.tableUuid = table.tableUuid
   extracts_readable : ∀ extract ∈ new.extracts, extract.Readable context new state.files
   extract_ids_not_reused : ∀ extract ∈ new.extracts, extract.extractId ∈ state.extractIds →
     ∃ old ∈ state.currentMetadata?, extract ∈ old.extracts
   create : base = none → new.metadataLog = [] ∧
-    ∀ extract ∈ new.extracts, ValidNewExtract context table state [] new extract
+    ∀ extract ∈ new.extracts, ValidNewExtract context history state [] new extract
   update : ∀ location, base = some location → ∃ old, state.files.metadata? location = some old ∧
     ValidUpdate old new location ∧
-    (∀ extract ∈ new.extracts, extract ∉ old.extracts → ValidNewExtract context table state old.schemas new extract) ∧
+    (∀ extract ∈ new.extracts, extract ∉ old.extracts → ValidNewExtract context history state old.schemas new extract) ∧
     ∀ extract ∈ new.extracts, extract ∈ old.extracts →
       state.files.tracking? (new.trackingLocation extract) = state.files.tracking? (old.trackingLocation extract)
 
 /-- The transitions of an index. A rejected commit is not a transition, because it changes nothing. -/
-inductive Step (table : Table) : IndexState Expr → IndexState Expr → Prop where
+inductive Step (history : List Table) : IndexState Expr → IndexState Expr → Prop where
   /-- Files are immutable and have unique names, so a location is written at most once. -/
   | write (state : IndexState Expr) (location : Location) (file : File Expr)
       (unique : location ∉ state.written) :
-      Step table state (state.write location file)
+      Step history state (state.write location file)
   /-- Swaps the metadata file, if no other commit replaced `base` since the writer read it. Each writer evaluates
   expressions in its own context. -/
   | commit (context : Context Expr) (state state' : IndexState Expr) (base : Option Location) (next : Location)
       (new : IndexMetadata Expr)
-      (valid : ValidCommit context table state base next new)
+      (valid : ValidCommit context history state base next new)
       (swapped : state.swap base next = some state') :
-      Step table state { state' with extractIds := new.extracts.map (·.extractId) ++ state.extractIds }
+      Step history state { state' with extractIds := new.extracts.map (·.extractId) ++ state.extractIds }
   /-- Deletes a file that no extract of the current index metadata references. -/
   | delete (state : IndexState Expr) (location : Location)
       (unreferenced : ¬ state.Referenced location) :
-      Step table state (state.delete location)
+      Step history state (state.delete location)
 
 /-- The state invariant: current metadata is well-formed, and every extract is a correct index of its snapshot.
 
@@ -764,11 +768,12 @@ end IndexState
 
 /-- An index and its source table.
 
-`snapshotIds` is history that no implementation stores. It expresses that snapshot IDs are not reused. -/
+`history` is not stored by any implementation. It expresses that snapshot IDs are not reused, and that an extract can be
+for a snapshot that is no longer in the table. -/
 structure System (Expr : Type) where
   table : Table
-  /-- The IDs of all snapshots that were ever in the table. -/
-  snapshotIds : List Int
+  /-- All versions of the table so far, including the current one. -/
+  history : List Table
   index : IndexState Expr
 
 namespace System
@@ -777,7 +782,11 @@ variable {Expr : Type}
 
 /-- A table that has no index yet. -/
 def initial (table : Table) : System Expr :=
-  { table, snapshotIds := table.snapshots.map (·.snapshotId), index := .initial }
+  { table, history := [table], index := .initial }
+
+/-- The IDs of all snapshots that were ever in the table. -/
+def snapshotIds (system : System Expr) : List Int :=
+  system.history.flatMap fun table => table.snapshots.map (·.snapshotId)
 
 /-- The rules for a change of the source table. Snapshots can be added and can expire, but do not change. -/
 structure ValidTableChange (system : System Expr) (new : Table) : Prop where
@@ -792,10 +801,10 @@ variable [ExpressionLanguage Expr]
 /-- The index and its source table change independently of each other. -/
 inductive Step : System Expr → System Expr → Prop where
   | index (system : System Expr) (index : IndexState Expr)
-      (step : IndexState.Step system.table system.index index) :
+      (step : IndexState.Step system.history system.index index) :
       Step system { system with index }
   | table (system : System Expr) (table : Table) (valid : system.ValidTableChange table) :
-      Step system { system with table, snapshotIds := table.snapshots.map (·.snapshotId) ++ system.snapshotIds }
+      Step system { system with table, history := table :: system.history }
 
 /-- The states that can be reached from a table that has no index yet. -/
 inductive Reachable : System Expr → Prop where

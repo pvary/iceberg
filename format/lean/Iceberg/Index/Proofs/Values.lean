@@ -104,6 +104,17 @@ theorem find_of_nodup {α β : Type} [BEq β] [LawfulBEq β] {id : α → β} {l
     have same : id other = id a := by simpa using List.find?_some found
     rw [eq_of_nodup_map unique (List.mem_of_find?_eq_some found) mem same]
 
+/-- Finding an element by a unique ID does not depend on the order of the list. -/
+theorem find_of_perm {α β : Type} [BEq β] [LawfulBEq β] {id : α → β} {l l' : List α} (perm : l'.Perm l)
+    (unique : (l.map id).Nodup) (b : β) : l'.find? (id · == b) = l.find? (id · == b) := by
+  cases found : l.find? (id · == b) with
+  | none =>
+    exact List.find?_eq_none.mpr fun a mem => List.find?_eq_none.mp found a (perm.mem_iff.mp mem)
+  | some a =>
+    have same : id a = b := by simpa using List.find?_some found
+    subst same
+    exact find_of_nodup ((perm.map id).nodup_iff.mpr unique) (perm.mem_iff.mpr (List.mem_of_find?_eq_some found))
+
 /-! ## Values of fields -/
 
 theorem admits_null (type : IcebergType) (required : Bool) : type.admits required .null = !required := by
