@@ -82,7 +82,7 @@ theorem range_scan_exact {Expr : Type} [ExpressionLanguage Expr] [LawfulExpressi
     (filter : IndexEntry → Bool)
     (in_range : ∀ entry key, orderingKey? reader metadata data.schema entry = some key → filter entry →
       range.Contains key) :
-    ScanIsExact metadata data.schema snapshot (regionsInRange range none data.regions) filter := by
+    ScanIsExact table metadata data.schema snapshot (regionsInRange range none data.regions) filter := by
   refine scan_exact indexes (range_skips range filter _ none nofun valid.regions_disjoint
     (fun r hr key hk => (region_key_le_max wf read valid r hr key hk).2) fun r hr entry he hf => ?_)
   obtain ⟨key, hk, h⟩ := mem_of_mapM_left ((read_schema_and_keys read).2 r hr) he
@@ -100,7 +100,7 @@ theorem shards_cover_index {Expr : Type} [ExpressionLanguage Expr] [LawfulExpres
     (shardOf : OrderingKey → Shard) (range : Shard → KeyRange) {shards : List Shard} (distinct : shards.Nodup)
     (assigned : ∀ region ∈ data.regions, ∀ key ∈ region.keys,
       shardOf key ∈ shards ∧ (range (shardOf key)).Contains key) :
-    ∃ live, snapshot.liveRows.mapM (indexEntry? metadata data.schema) = some live ∧
+    ∃ live, indexEntries? table metadata data.schema snapshot = some live ∧
       (shards.flatMap (data.scanShard reader metadata shardOf range)).Perm live := by
   obtain ⟨live, map, perm⟩ := indexes.complete
   refine ⟨live, map, .trans ?_ perm⟩
@@ -223,7 +223,7 @@ theorem stats_scan_exact {context : Context Expr} {metadata : IndexMetadata Expr
     (field_exists : (metadata.fieldType? data.schema id).isSome) (range : ValueRange) (filter : IndexEntry → Bool)
     (in_range : ∀ entry v, fieldValue? reader metadata data.schema entry id = some v → filter entry →
       range.Contains v) :
-    ScanIsExact metadata data.schema snapshot (data.regions.filter (Region.mayContain id range)) filter := by
+    ScanIsExact table metadata data.schema snapshot (data.regions.filter (Region.mayContain id range)) filter := by
   refine scan_exact indexes (filter_skips fun r hr entry he hf => ?_)
   unfold Region.mayContain
   cases found : r.tracked.contentStats.bind fun stats => stats.find? (·.fieldId == id) with

@@ -253,7 +253,9 @@ theorem metadata_wellFormed (lastUpdatedMs : Int) (extracts : List Extract) (met
     simp only [metadata, List.mem_singleton] at hf
     subst hf
     simp only [ExpressionLanguage.references, List.mem_singleton] at hr
-    exact ⟨⟨1, 1⟩, List.mem_cons_self, hr⟩
+    refine ⟨⟨1, 1⟩, List.mem_cons_self, hr, fun schema hs => ?_⟩
+    simp only [metadata, List.mem_singleton] at hs
+    subst hs; rfl
   case ordering_key_primitive =>
     intro id hi schema hs
     simp only [metadata, List.mem_cons, List.not_mem_nil, or_false] at hi hs
@@ -337,13 +339,12 @@ theorem region_valid (tracked : TrackingFileEntry) (entries : List IndexEntry) (
 
 theorem matchesSource :
     MatchesSource (metadata lastUpdatedMs extracts metadataLog).identityFields eventsSchema extractSchema := by
-  intro identity h
-  simp only [metadata, List.mem_cons, List.not_mem_nil, or_false] at h
+  intro column h
+  simp only [extractSchema, List.mem_cons, List.not_mem_nil, or_false] at h
   rcases h with rfl | rfl | rfl
-  · exact ⟨_, List.mem_cons_self, rfl, .inl ⟨_, List.mem_cons_self, rfl, rfl, rfl, by decide⟩⟩
-  · exact ⟨_, .tail _ (.head _), rfl, .inr ⟨⟨2147483646, "_file", some .string⟩, by decide, rfl, rfl, rfl⟩⟩
-  · exact ⟨_, .tail _ (.tail _ (.head _)), rfl,
-      .inr ⟨⟨2147483645, "_pos", some .long⟩, by decide, rfl, rfl, rfl⟩⟩
+  · exact ⟨by decide, rfl⟩
+  · exact ⟨⟨2147483646, "_file", some .string⟩, by decide, rfl, rfl, rfl⟩
+  · exact ⟨⟨2147483645, "_pos", some .long⟩, by decide, rfl, rfl, rfl⟩
 
 theorem data1_valid : data1.Valid () (metadata lastUpdatedMs extracts metadataLog) extract1 where
   tracking_file_size := rfl
@@ -417,11 +418,12 @@ def choices1 : WriterChoices :=
     trackingFileSize := fun _ => 4382 }
 
 /-- The writer creates exactly the files of the first extract. -/
-theorem writer_creates_extract1 : writeExtract () metadata1 extractSchema choices1 snapshot1 =
+theorem writer_creates_extract1 : writeExtract () (events [snapshot1]) metadata1 extractSchema choices1 snapshot1 =
     some { extract := extract1, tracking := trackingFile1
            regions := [(tracked1, regionFile1), (tracked2, regionFile2)] } := by
-  have split : writeExtract () metadata1 extractSchema choices1 snapshot1 = some (writeFiles choices1 extractSchema
-      snapshot1 [region1.keys.zip region1.entries, region2.keys.zip region2.entries]) := rfl
+  have split : writeExtract () (events [snapshot1]) metadata1 extractSchema choices1 snapshot1 =
+      some (writeFiles choices1 extractSchema snapshot1
+        [region1.keys.zip region1.entries, region2.keys.zip region2.entries]) := rfl
   have path1 : choices1.regionFile 0 = regionPath1 := by decide
   have path2 : choices1.regionFile 1 = regionPath2 := by decide
   simp only [split, writeFiles, writeRegion, List.zipIdx, List.map, path1, path2]
@@ -443,14 +445,16 @@ theorem choices1_valid : choices1.Valid metadata1 snapshot1 where
 /-- The first snapshot meets the conditions of `writer_creates_correct_extract`. -/
 theorem snapshot1_indexable : Indexable () (events [snapshot1]) metadata1 extractSchema snapshot1 ∧
     ∀ row ∈ snapshot1.liveRows, row.Conforms eventsSchema := by
-  refine ⟨⟨⟨eventsSchema, rfl, matchesSource _ _ _⟩, ?_, fun row h entry he field hf _ => ?_⟩, fun row h => ?_⟩
+  refine ⟨⟨⟨eventsSchema, rfl, matchesSource _ _ _⟩, ?_, fun entries map e mem field hf _ => ?_⟩, fun row h => ?_⟩
   · show ∀ identity ∈ metadata1.identityFields, _
     decide
-  all_goals
-    simp only [snapshot1, List.mem_cons, List.not_mem_nil, or_false] at h
   · obtain rfl := List.mem_singleton.mp hf
-    rcases h with rfl | rfl | rfl | rfl | rfl <;> obtain rfl := Option.some.inj he <;> rfl
-  · rcases h with rfl | rfl | rfl | rfl | rfl <;> constructor <;> decide
+    obtain rfl : [entry 84721 dataFile0 14, entry 55310 dataFile0 92, entry 12094 dataFile1 3, entry 3277 dataFile1 8,
+      entry 20311 dataFile1 20] = entries := Option.some.inj map
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+    rcases mem with rfl | rfl | rfl | rfl | rfl <;> rfl
+  · simp only [snapshot1, List.mem_cons, List.not_mem_nil, or_false] at h
+    rcases h with rfl | rfl | rfl | rfl | rfl <;> exact ⟨⟨by decide, trivial, trivial⟩, by decide⟩
 
 /-! ## The lifecycle of the index -/
 
@@ -705,7 +709,7 @@ theorem readers_split_index :
 open Classical in
 /-- Every lookup in the first extract returns exactly the live rows with the key. -/
 theorem lookups_are_exact (key : OrderingKey) :
-    ∃ live, snapshot1.liveRows.mapM (indexEntry? metadata1 extractSchema) = some live ∧
+    ∃ live, indexEntries? (events [snapshot1]) metadata1 extractSchema snapshot1 = some live ∧
       (data1.lookup () metadata1 key).Perm
         (live.filter fun entry => orderingKey? () metadata1 extractSchema entry = some key) := by
   obtain ⟨data, read, valid, indexes⟩ := extract1_correct _ _ _ [snapshot1] created.files rfl

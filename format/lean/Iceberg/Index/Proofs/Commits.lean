@@ -251,9 +251,11 @@ theorem data_indexes (same : SameMeaning context context' old new) {table : Tabl
     schema_matches_source := by rw [same.identity_fields]; exact indexes.schema_matches_source
     metadata_columns_not_null := by rw [same.identity_fields]; exact indexes.metadata_columns_not_null
     complete := by
-      have entry : indexEntry? new data.schema = indexEntry? old data.schema := by
-        funext row; simp only [indexEntry?, same.identity_fields]
-      rw [entry]; exact indexes.complete }
+      have entries : indexEntries? table new data.schema snapshot = indexEntries? table old data.schema snapshot := by
+        have entry (source : Schema) : indexEntry? new source data.schema = indexEntry? old source data.schema := by
+          funext row; simp only [indexEntry?, same.identity_fields]
+        simp only [indexEntries?, entry]
+      rw [entries]; exact indexes.complete }
 
 theorem read_extract (same : SameMeaning context context' old new) {files : Files Expr} {extract : Extract}
     (schema : new.schema? extract.extractSchemaId = old.schema? extract.extractSchemaId)
@@ -381,7 +383,11 @@ theorem table_change_keeps_valid (context : Context Expr) (system : System Expr)
   refine ⟨(extracts extract mem).1, fun snapshot hs id => ?_⟩
   rcases change.snapshots_unchanged snapshot hs with ⟨old, same⟩ | new_id
   · obtain ⟨data, read, data_valid, indexes⟩ := (extracts extract mem).2 snapshot old id
-    exact ⟨data, read, data_valid, { indexes with schema_matches_source := same ▸ indexes.schema_matches_source }⟩
+    have entries : indexEntries? new metadata data.schema snapshot =
+        indexEntries? system.table metadata data.schema snapshot := by simp only [indexEntries?, same]
+    exact ⟨data, read, data_valid, { indexes with
+      schema_matches_source := same ▸ indexes.schema_matches_source
+      complete := entries ▸ indexes.complete }⟩
   · have current_metadata : metadata ∈ system.index.currentMetadata? := by
       simp [IndexState.currentMetadata?, current, file]
     exact absurd (id ▸ known metadata current_metadata extract mem) new_id
@@ -504,7 +510,7 @@ theorem reachable_lookup_exact [LawfulExpressionLanguage Expr] {system : System 
     (current : metadata ∈ system.index.currentMetadata?) {snapshot : Snapshot} (hs : snapshot ∈ system.table.snapshots)
     {extract : Extract} (he : extract ∈ metadata.extractsFor snapshot.snapshotId) :
     ∃ data, readExtract reader metadata system.index.files extract = some data ∧
-      ∀ key, ∃ live, snapshot.liveRows.mapM (indexEntry? metadata data.schema) = some live ∧
+      ∀ key, ∃ live, indexEntries? system.table metadata data.schema snapshot = some live ∧
         (data.lookup reader metadata key).Perm
           (live.filter fun entry => orderingKey? reader metadata data.schema entry = some key) := by
   obtain ⟨location, hc, file⟩ := Option.bind_eq_some_iff.mp current

@@ -20,6 +20,7 @@ under the License.
 import Iceberg.Index.Writer
 import Iceberg.Index.Proofs.Evolution
 import Iceberg.Index.Proofs.Lookup
+import Iceberg.Index.Proofs.Source
 
 /-!
 # Proofs: Writing an Index
@@ -36,96 +37,8 @@ open Iceberg.ExpressionLanguage (Context)
 
 namespace Iceberg.Index
 
-/-! ## Values of source rows -/
-
-mutual
-
-/-- Whether a value belongs to a type does not depend on nested field IDs. -/
-theorem admits_eraseIds : ∀ (type : IcebergType) (required : Bool) (v : Value),
-    type.eraseIds.admits required v = type.admits required v
-  | .primitive _, _, _ | .variant, _, _ => by simp [IcebergType.eraseIds]
-  | .struct fields, _, v => by
-    cases v <;> simp [IcebergType.eraseIds, IcebergType.admits, fieldsAdmit_eraseIds fields]
-  | .list _ elementRequired element, _, v => by
-    have same : element.eraseIds.admits elementRequired = element.admits elementRequired :=
-      funext (admits_eraseIds element elementRequired)
-    cases v <;> simp [IcebergType.eraseIds, IcebergType.admits, same]
-  | .map _ key _ valueRequired value, _, v => by
-    have same_key : key.eraseIds.admits true = key.admits true := funext (admits_eraseIds key true)
-    have same_value : value.eraseIds.admits valueRequired = value.admits valueRequired :=
-      funext (admits_eraseIds value valueRequired)
-    cases v <;> simp [IcebergType.eraseIds, IcebergType.admits, same_key, same_value]
-
-theorem fieldsAdmit_eraseIds : ∀ (fields : List Field) (values : List Value),
-    fieldsAdmit (eraseFieldIds fields) values = fieldsAdmit fields values
-  | [], _ => by simp [eraseFieldIds]
-  | ⟨_, _, _, _⟩ :: _, [] => by simp [eraseFieldIds, fieldsAdmit]
-  | ⟨_, _, required, type⟩ :: fields, v :: values => by
-    simp [eraseFieldIds, fieldsAdmit, admits_eraseIds type required v, fieldsAdmit_eraseIds fields values]
-
-end
-
-theorem admits_required {type : IcebergType} {v : Value} (h : type.admits false v) (not_null : v.isNull = false)
-    (required : Bool) : type.admits required v := by
-  cases type <;> cases v <;> simp_all [IcebergType.admits, Value.isNull]
-
-theorem metadataColumn_reserved : ∀ column ∈ metadataColumns, maxFieldId < column.id := by decide
-
 variable {Expr : Type} [ExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
   {schema : Schema} {table : Table} {snapshot : Snapshot}
-
-/-- Every column of an index entry has a value that belongs to its type. -/
-theorem column_has_value (wf : metadata.WellFormed) (hs : schema ∈ metadata.schemas) {source : Schema}
-    (matching : MatchesSource metadata.identityFields source schema) {row : Row} (conforms : row.Conforms source)
-    (not_null : ∀ identity ∈ metadata.identityFields, maxFieldId < identity.sourceId →
-      (row identity.sourceId).isNull = false) {column : Field} (hc : column ∈ schema.fields) :
-    ∃ v, (metadata.identityFields.find? (·.fieldId == column.id)).map (fun identity => row identity.sourceId) = some v ∧
-      column.type.admits column.required v := by
-  have ids := wf.columns_are_identity_columns schema hs
-  obtain ⟨identity, hi, same_id⟩ := List.mem_map.mp (ids.mem_iff.mp (List.mem_map_of_mem hc))
-  obtain ⟨other, ho, other_id, stores⟩ := matching identity hi
-  obtain rfl := eq_of_nodup_map (ids.nodup_iff.mpr wf.identity_field_ids_unique) ho hc (other_id.trans same_id)
-  refine ⟨row identity.sourceId, by rw [← same_id, find_of_nodup wf.identity_field_ids_unique hi]; rfl, ?_⟩
-  rcases stores with ⟨nested, mem, id, single, same_type, optional⟩ | ⟨metadata_column, mem, id, type, required⟩
-  · have admitted := conforms.table_fields nested mem single
-    rw [id, ← admits_eraseIds, ← same_type, admits_eraseIds] at admitted
-    cases nullable : nested.nullable with
-    | true => rw [optional nullable]; simpa [nullable] using admitted
-    | false =>
-      rw [nullable] at admitted
-      cases other.required with
-      | true => exact admitted
-      | false => exact admits_optional admitted
-  · have mem := (List.mem_filter.mp mem).1
-    obtain ⟨primitive, hp, same_type⟩ := Option.map_eq_some_iff.mp type
-    have admitted := conforms.metadata_columns metadata_column mem primitive hp
-    rw [id, same_type] at admitted
-    exact admits_required admitted (not_null identity hi (id ▸ metadataColumn_reserved _ mem)) _
-
-theorem fieldsAdmit_of_columns {value : Field → Option Value} : ∀ {fields : List Field} {values : List Value},
-    fields.mapM value = some values →
-      (∀ column ∈ fields, ∀ v, value column = some v → column.type.admits column.required v) →
-        fieldsAdmit fields values
-  | [], _, h, _ => by simp at h; subst h; rfl
-  | ⟨_, _, _, _⟩ :: _, _, h, admitted => by
-    obtain ⟨v, vs, hv, hvs, rfl⟩ := mapM_cons_some h
-    simp only [fieldsAdmit, Bool.and_eq_true]
-    exact ⟨admitted _ (.head _) v hv, fieldsAdmit_of_columns hvs fun column mem => admitted column (.tail _ mem)⟩
-
-/-- Every live row has an index entry that conforms to the extract schema. -/
-theorem row_has_entry (wf : metadata.WellFormed) (hs : schema ∈ metadata.schemas) {source : Schema}
-    (matching : MatchesSource metadata.identityFields source schema) {row : Row} (conforms : row.Conforms source)
-    (not_null : ∀ identity ∈ metadata.identityFields, maxFieldId < identity.sourceId →
-      (row identity.sourceId).isNull = false) :
-    ∃ entry, indexEntry? metadata schema row = some entry ∧ fieldsAdmit schema.fields entry := by
-  have has_value {column : Field} (hc : column ∈ schema.fields) :=
-    column_has_value wf hs matching conforms not_null hc
-  obtain ⟨entry, map, _⟩ := mapM_isSome (l := schema.fields)
-    (f := fun column => (metadata.identityFields.find? (·.fieldId == column.id)).map fun identity =>
-      row identity.sourceId) fun column hc => by obtain ⟨_, hv, _⟩ := has_value hc; rw [hv]; rfl
-  refine ⟨entry, map, fieldsAdmit_of_columns map fun column hc v hv => ?_⟩
-  obtain ⟨_, hv', admitted⟩ := has_value hc
-  exact Option.some.inj (hv'.symm.trans hv) ▸ admitted
 
 /-! ## Reading a file with the schema that it was written with -/
 
@@ -450,7 +363,7 @@ theorem written_files_correct [LawfulExpressionLanguage Expr] (wf : metadata.Wel
     {choices : WriterChoices} (valid : choices.Valid metadata snapshot) (files : Files Expr)
     {split : List (List KeyedEntry)} (sound : ∀ entries ∈ split, Sound context metadata schema entries)
     (disjoint : split.Pairwise fun a b => ∀ last ∈ a.getLast?, ∀ entry ∈ b, keyLT last.1 entry.1)
-    {live : List IndexEntry} (hlive : snapshot.liveRows.mapM (indexEntry? metadata schema) = some live)
+    {live : List IndexEntry} (hlive : indexEntries? table metadata schema snapshot = some live)
     (complete : (split.flatten.map (·.2)).Perm live) :
     (writeFiles choices schema snapshot split).extract.Correct context table metadata
       ((writeFiles choices schema snapshot split).store metadata files) snapshot := by
@@ -523,21 +436,22 @@ theorem writer_creates_correct_extract [LawfulExpressionLanguage Expr] (wf : met
     (hs : schema ∈ metadata.schemas) (indexable : Indexable context table metadata schema snapshot)
     (rows_conform : ∀ source ∈ table.schemaOf? snapshot, ∀ row ∈ snapshot.liveRows, row.Conforms source)
     {choices : WriterChoices} (valid : choices.Valid metadata snapshot) (files : Files Expr) :
-    ∃ new, writeExtract context metadata schema choices snapshot = some new ∧
+    ∃ new, writeExtract context table metadata schema choices snapshot = some new ∧
       new.extract.Correct context table metadata (new.store metadata files) snapshot := by
   obtain ⟨source, hsource, matching⟩ := indexable.schema_matches_source
   -- Every live row has an index entry with an ordering key
   have row_entry (row : Row) (hr : row ∈ snapshot.liveRows) :=
-    row_has_entry wf hs matching (rows_conform source hsource row hr)
+    row_has_entry wf.identity_field_ids_unique matching (rows_conform source hsource row hr)
       fun identity hi reserved => indexable.metadata_columns_not_null identity hi reserved row hr
-  obtain ⟨live, hlive, _⟩ := mapM_isSome (f := indexEntry? metadata schema) (l := snapshot.liveRows)
+  obtain ⟨live, map, _⟩ := mapM_isSome (f := indexEntry? metadata source schema) (l := snapshot.liveRows)
     fun row hr => by obtain ⟨_, h, _⟩ := row_entry row hr; rw [h]; rfl
+  have hlive : indexEntries? table metadata schema snapshot = some live := by simp [indexEntries?, hsource, map]
   have live_entry (entry : IndexEntry) (he : entry ∈ live) :
       fieldsAdmit schema.fields entry ∧ ∃ key, orderingKey? context metadata schema entry = some key := by
-    obtain ⟨row, hr, h⟩ := mem_of_mapM_right hlive he
+    obtain ⟨row, hr, h⟩ := mem_of_mapM_right map he
     obtain ⟨entry', h', conform⟩ := row_entry row hr
     obtain rfl := Option.some.inj (h.symm.trans h')
-    exact ⟨conform, entry_has_key wf hs conform (indexable.ordering_key_has_value row hr entry h)⟩
+    exact ⟨conform, entry_has_key wf hs conform (indexable.ordering_key_has_value live hlive entry he)⟩
   obtain ⟨keyed, hkeyed, _⟩ := mapM_isSome (l := live)
     (f := fun entry => (orderingKey? context metadata schema entry).map (·, entry))
     fun entry he => by obtain ⟨_, _, h⟩ := live_entry entry he; rw [h]; rfl
@@ -570,10 +484,9 @@ theorem correct_extract_needs_indexable {files : Files Expr} {extract : Extract}
   obtain ⟨data, read, _, indexes⟩ := correct
   obtain ⟨hs, keys⟩ := read_schema_and_keys read
   refine ⟨data.schema, hs, indexes.schema_matches_source, indexes.metadata_columns_not_null, ?_⟩
-  intro row hr entry he field _ hi
-  obtain ⟨live, map, perm⟩ := indexes.complete
-  obtain ⟨entry', mem, he'⟩ := mem_of_mapM_left map hr
-  obtain rfl := Option.some.inj (he'.symm.trans he)
+  intro live map entry mem field _ hi
+  obtain ⟨live', map', perm⟩ := indexes.complete
+  obtain rfl := Option.some.inj (map.symm.trans map')
   obtain ⟨region, hregion, mem⟩ := List.mem_flatMap.mp (perm.mem_iff.mpr mem)
   obtain ⟨_, _, hk⟩ := mem_of_mapM_left (keys region hregion) mem
   obtain ⟨_, _, hv⟩ := mem_of_mapM_left hk hi

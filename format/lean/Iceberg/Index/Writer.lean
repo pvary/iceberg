@@ -46,7 +46,7 @@ structure Indexable {Expr : Type} [ExpressionLanguage Expr] (context : Context E
   metadata_columns_not_null : ∀ identity ∈ metadata.identityFields, maxFieldId < identity.sourceId →
     ∀ row ∈ snapshot.liveRows, (row identity.sourceId).isNull = false
   /-- An expression in `ordering-key` has a result for every live row. The result can be null. -/
-  ordering_key_has_value : ∀ row ∈ snapshot.liveRows, ∀ entry ∈ indexEntry? metadata schema row,
+  ordering_key_has_value : ∀ entries ∈ indexEntries? table metadata schema snapshot, ∀ entry ∈ entries,
     ∀ field ∈ metadata.statsFields, field.fieldId ∈ metadata.orderingKey →
       (fieldValue? context metadata schema entry field.fieldId).isSome
 
@@ -148,9 +148,10 @@ def writeFiles (choices : WriterChoices) (schema : Schema) (snapshot : Snapshot)
   { extract, tracking, regions }
 
 /-- Creates an extract for a snapshot. The result is `none` if an index entry or its ordering key has no value. -/
-def writeExtract {Expr : Type} [ExpressionLanguage Expr] (context : Context Expr) (metadata : IndexMetadata Expr)
-    (schema : Schema) (choices : WriterChoices) (snapshot : Snapshot) : Option NewExtract := do
-  let entries ← snapshot.liveRows.mapM (indexEntry? metadata schema)
+def writeExtract {Expr : Type} [ExpressionLanguage Expr] (context : Context Expr) (table : Table)
+    (metadata : IndexMetadata Expr) (schema : Schema) (choices : WriterChoices) (snapshot : Snapshot) :
+    Option NewExtract := do
+  let entries ← indexEntries? table metadata schema snapshot
   let keyed ← entries.mapM fun entry => (orderingKey? context metadata schema entry).map (·, entry)
   return writeFiles choices schema snapshot (splitByKey choices.targetRecordCount [] (sortByKey keyed))
 

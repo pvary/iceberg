@@ -68,7 +68,7 @@ theorem skip_all {filter : IndexEntry → Bool} : ∀ {regions : List Region},
 theorem scan_exact {Expr : Type} {table : Table} {metadata : IndexMetadata Expr} {extract : Extract}
     {snapshot : Snapshot} {data : ExtractData} (indexes : data.Indexes table metadata extract snapshot)
     {filter : IndexEntry → Bool} {kept : List Region} (skips : OnlySkips filter data.regions kept) :
-    ScanIsExact metadata data.schema snapshot kept filter := by
+    ScanIsExact table metadata data.schema snapshot kept filter := by
   obtain ⟨live, map, perm⟩ := indexes.complete
   exact ⟨live, map, scan_of_skips skips ▸ perm.filter _⟩
 
@@ -183,7 +183,7 @@ The reader can use another engine or other function versions than the writer. -/
 theorem lookup_exact [LawfulExpressionLanguage Expr] {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
     (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
     (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) (key : OrderingKey) :
-    ∃ live, snapshot.liveRows.mapM (indexEntry? metadata data.schema) = some live ∧
+    ∃ live, indexEntries? table metadata data.schema snapshot = some live ∧
       (data.lookup reader metadata key).Perm
         (live.filter fun entry => orderingKey? reader metadata data.schema entry = some key) := by
   obtain ⟨live, map, perm⟩ := indexes.complete
@@ -203,20 +203,17 @@ theorem lookup_missing_row [LawfulExpressionLanguage Expr] {table : Table} {snap
     (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
     (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) (key : OrderingKey) :
     data.lookup reader metadata key = [] ↔
-      ∀ row ∈ snapshot.liveRows, ∀ entry, indexEntry? metadata data.schema row = some entry →
+      ∀ live ∈ indexEntries? table metadata data.schema snapshot, ∀ entry ∈ live,
         orderingKey? reader metadata data.schema entry ≠ some key := by
   obtain ⟨live, map, perm⟩ := lookup_exact wf read valid indexes reader key
   constructor
-  · intro empty row hr entry he same
+  · intro empty live' map' entry mem same
     rw [empty] at perm
-    obtain ⟨entry', mem, he'⟩ := mem_of_mapM_left map hr
-    obtain rfl := Option.some.inj (he.symm.trans he')
+    obtain rfl := Option.some.inj (map.symm.trans map')
     exact List.filter_eq_nil_iff.mp perm.nil_eq.symm entry mem (decide_eq_true same)
   · intro missing
     have none : live.filter (fun entry => orderingKey? reader metadata data.schema entry = some key) = [] := by
-      refine List.filter_eq_nil_iff.mpr fun entry mem => ?_
-      obtain ⟨row, hr, he⟩ := mem_of_mapM_right map mem
-      simpa using missing row hr entry he
+      exact List.filter_eq_nil_iff.mpr fun entry mem => by simpa using missing live map entry mem
     exact (none ▸ perm).eq_nil
 
 /-! ## Batch lookups -/
@@ -416,6 +413,7 @@ theorem record_counts_add_up {table : Table} {snapshot : Snapshot}
     (indexes : data.Indexes table metadata extract snapshot) :
     (data.tracking.entries.map (·.recordCount)).sum = snapshot.liveRows.length := by
   obtain ⟨live, map, perm⟩ := indexes.complete
+  obtain ⟨_, _, map⟩ := Option.bind_eq_some_iff.mp map
   rw [← length_of_mapM map, ← perm.length_eq, List.length_flatMap]
   have regions := (readExtract_some read).2.2
   have counts : ∀ {tracked : List TrackingFileEntry} {regions : List Region},

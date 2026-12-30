@@ -109,14 +109,33 @@ structure StatsField (Expr : Type) where
 
 /-! ## Snapshots -/
 
-/-- The values of one row by field ID, including the metadata columns of the row. -/
+/-- The values of one row by field ID, including nested fields and the metadata columns of the row. -/
 abbrev Row := FieldId → Value
 
-/-- Whether the values of a row belong to the types of its columns. Fields nested in a list or map are checked with the
-list or map. -/
+mutual
+
+/-- Whether the nested fields of a struct value have the values that the row has for them. All fields of a null struct
+are null. -/
+def Row.ConformsNested (row : Row) : IcebergType → Value → Prop
+  | .struct fields, .struct values => values = fields.map (fun field => row field.id) ∧ row.ConformsFields fields
+  | .struct fields, _ => row.NullFields fields
+  | _, _ => True
+
+/-- Whether the values of a row belong to the types of the fields of a struct that is not null. -/
+def Row.ConformsFields (row : Row) : List Field → Prop
+  | [] => True
+  | ⟨id, _, required, type⟩ :: fields =>
+    type.admits required (row id) ∧ row.ConformsNested type (row id) ∧ row.ConformsFields fields
+
+def Row.NullFields (row : Row) : List Field → Prop
+  | [] => True
+  | ⟨id, _, _, type⟩ :: fields => row id = .null ∧ row.ConformsNested type .null ∧ row.NullFields fields
+
+end
+
+/-- Whether the values of a row belong to the types of its columns. -/
 structure Row.Conforms (schema : Schema) (row : Row) : Prop where
-  table_fields : ∀ nested ∈ schema.allFields, nested.singleValued →
-    nested.field.type.admits (!nested.nullable) (row nested.field.id)
+  table_fields : row.ConformsFields schema.fields
   metadata_columns : ∀ column ∈ metadataColumns, ∀ type ∈ column.type,
     (IcebergType.primitive type).admits false (row column.id)
 

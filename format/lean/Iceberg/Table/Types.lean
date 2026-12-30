@@ -134,22 +134,6 @@ def Schema.allFields (schema : Schema) : List NestedField :=
 def Schema.singleValuedField? (schema : Schema) (id : FieldId) : Option Field :=
   (schema.allFields.find? fun f => f.singleValued && f.field.id == id).map (·.field)
 
-mutual
-
-/-- Replaces all nested field IDs with `0`, so that types can be compared across field ID spaces. -/
-def IcebergType.eraseIds : IcebergType → IcebergType
-  | .primitive type => .primitive type
-  | .variant => .variant
-  | .struct fields => .struct (eraseFieldIds fields)
-  | .list _ required element => .list 0 required element.eraseIds
-  | .map _ key _ required value => .map 0 key.eraseIds 0 required value.eraseIds
-
-def eraseFieldIds : List Field → List Field
-  | [] => []
-  | ⟨_, name, required, type⟩ :: rest => ⟨0, name, required, type.eraseIds⟩ :: eraseFieldIds rest
-
-end
-
 /-- The largest field ID that is not reserved for metadata columns. -/
 def maxFieldId : FieldId := 2147483447
 

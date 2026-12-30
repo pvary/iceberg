@@ -43,9 +43,9 @@ def scan (regions : List Region) (filter : IndexEntry → Bool) : List IndexEntr
 
 /-- Whether a scan returns exactly the index entries of the live rows for which the filter is true, including
 duplicates. -/
-def ScanIsExact {Expr : Type} (metadata : IndexMetadata Expr) (schema : Schema) (snapshot : Snapshot)
+def ScanIsExact {Expr : Type} (table : Table) (metadata : IndexMetadata Expr) (schema : Schema) (snapshot : Snapshot)
     (regions : List Region) (filter : IndexEntry → Bool) : Prop :=
-  ∃ live, snapshot.liveRows.mapM (indexEntry? metadata schema) = some live ∧
+  ∃ live, indexEntries? table metadata schema snapshot = some live ∧
     (scan regions filter).Perm (live.filter filter)
 
 variable {Expr : Type} [ExpressionLanguage Expr]
