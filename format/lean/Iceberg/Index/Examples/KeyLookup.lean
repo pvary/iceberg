@@ -239,6 +239,11 @@ theorem metadata_wellFormed (lastUpdatedMs : Int) (extracts : List Extract) (met
     simp only [metadata, List.mem_singleton] at h
     subst h
     constructor <;> simp [extractSchema, Schema.allFields, structFields, IcebergType.nestedFields, maxFieldId]
+  case columns_are_identity_columns =>
+    intro schema hs
+    simp only [metadata, List.mem_singleton] at hs
+    subst hs
+    exact .refl [1, 2, 3]
   case stats_result_type_widens_to_data_type =>
     intro field hf schema hs
     simp only [metadata, List.mem_singleton] at hf hs
@@ -254,7 +259,7 @@ theorem metadata_wellFormed (lastUpdatedMs : Int) (extracts : List Extract) (met
     simp only [metadata, List.mem_singleton] at hf
     subst hf
     simp only [ExpressionLanguage.references, List.mem_singleton] at hr
-    refine ⟨⟨1, 1⟩, List.mem_cons_self, hr, fun schema hs => ?_⟩
+    refine ⟨1, hr, fun schema hs => ?_⟩
     simp only [metadata, List.mem_singleton] at hs
     subst hs; rfl
   case ordering_key_primitive =>

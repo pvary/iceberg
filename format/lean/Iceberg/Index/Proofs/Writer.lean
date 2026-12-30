@@ -58,7 +58,7 @@ theorem promote_self : ∀ (type : IcebergType) (required : Bool) (v : Value), t
   | type, _, .null, _ => promote_null type type
   | .primitive type, _, v, _ => by
     cases type <;> cases v <;> simp [IcebergType.promote, PrimitiveType.promote]
-  | .variant, _, v, _ => by cases v <;> simp [IcebergType.promote]
+  | .variant, _, v, _ | .file, _, v, _ => by cases v <;> simp [IcebergType.promote]
   | .struct fields, _, .struct values, h => by
     simp only [IcebergType.admits] at h
     simp [IcebergType.promote, promoteFields_self fields values h]

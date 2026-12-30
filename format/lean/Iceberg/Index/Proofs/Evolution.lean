@@ -180,7 +180,7 @@ mutual
 
 theorem typeEvolvesTo_refl : ∀ type, TypeEvolvesTo type type
   | .primitive _ => widensTo_primitive.mpr (.inl rfl)
-  | .variant => trivial
+  | .variant | .file => trivial
   | .struct fields => fieldsEvolveTo_refl fields
   | .list _ _ element => ⟨rfl, id, typeEvolvesTo_refl element⟩
   | .map _ key _ _ value => ⟨rfl, typeEvolvesTo_refl key, rfl, id, typeEvolvesTo_refl value⟩
@@ -213,7 +213,7 @@ theorem typeEvolvesTo_trans : ∀ a b c, TypeEvolvesTo a b → TypeEvolvesTo b c
       cases a <;> simp only [TypeEvolvesTo] at hab
       cases c <;> simp only [TypeEvolvesTo] at hbc ⊢
     | _ => cases a <;> simp only [TypeEvolvesTo] at hab
-  | .variant, b, c, hab, hbc => by
+  | .variant, b, c, hab, hbc | .file, b, c, hab, hbc => by
     cases b <;> simp only [TypeEvolvesTo] at hab
     exact hbc
   | .struct _, b, c, hab, hbc => by
@@ -360,11 +360,12 @@ theorem type_readable : ∀ (old new : IcebergType) (v : Value) (required requir
       cases v <;> simp [IcebergType.admits, PrimitiveType.admits] at admitted
       exact ⟨.null, rfl, by cases required' <;> simp_all [IcebergType.admits]⟩
     | _ => cases old <;> exact evolves.elim
-  | .variant, new, v, _, required', evolves, weaker, admitted, _ => by
+  | .variant, new, v, _, required', evolves, weaker, admitted, _
+  | .file, new, v, _, required', evolves, weaker, admitted, _ => by
     cases new <;> simp only [TypeEvolvesTo] at evolves
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true, Bool.not_eq_true'] at admitted
     · exact ⟨.null, rfl, by cases required' <;> simp_all [IcebergType.admits]⟩
-    · exact ⟨_, rfl, rfl⟩
+    · exact ⟨_, rfl, by first | rfl | exact admitted⟩
   | .struct old, new, v, _, required', evolves, weaker, admitted, in_range => by
     cases new <;> simp only [TypeEvolvesTo] at evolves
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true, Bool.not_eq_true'] at admitted

@@ -125,22 +125,24 @@ abbrev Row := FieldId → Value
 
 mutual
 
-/-- Whether the nested fields of a struct value have the values that the row has for them. All fields of a null struct
-are null. -/
-def Row.ConformsNested (row : Row) : IcebergType → Value → Prop
+/-- Whether the nested fields of a struct or file have the values that the row has for them. All fields of a null struct
+or file are null. `fieldId` is the ID of the field that has the type. -/
+def Row.ConformsNested (row : Row) (fieldId : FieldId) : IcebergType → Value → Prop
   | .struct fields, .struct values => values = fields.map (fun field => row field.id) ∧ row.ConformsFields fields
   | .struct fields, _ => row.NullFields fields
+  | .file, .struct values => values = (fileFields fieldId).map fun field => row field.id
+  | .file, _ => ∀ field ∈ fileFields fieldId, row field.id = .null
   | _, _ => True
 
 /-- Whether the values of a row belong to the types of the fields of a struct that is not null. -/
 def Row.ConformsFields (row : Row) : List Field → Prop
   | [] => True
   | ⟨id, _, required, type⟩ :: fields =>
-    type.admits required (row id) ∧ row.ConformsNested type (row id) ∧ row.ConformsFields fields
+    type.admits required (row id) ∧ row.ConformsNested id type (row id) ∧ row.ConformsFields fields
 
 def Row.NullFields (row : Row) : List Field → Prop
   | [] => True
-  | ⟨id, _, _, type⟩ :: fields => row id = .null ∧ row.ConformsNested type .null ∧ row.NullFields fields
+  | ⟨id, _, _, type⟩ :: fields => row id = .null ∧ row.ConformsNested id type .null ∧ row.NullFields fields
 
 end
 

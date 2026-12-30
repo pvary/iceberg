@@ -143,17 +143,105 @@ theorem nullableFields_null : ∀ fields : List Field, NullableFields fields (fi
   | [] => trivial
   | ⟨_, _, _, type⟩ :: fields => ⟨by rw [admits_null]; rfl, nullableFields_null fields⟩
 
+/-! ### Sub-fields of a `file` -/
+
+theorem subFieldValueOf_field {id : FieldId} {w : Value} : ∀ {subFields : List (String × PrimitiveType)}
+    {base : FieldId} {values : List Value}, subFieldValueOf id (assignSubFieldIds base subFields) values = some w →
+      subFieldsAdmit subFields values → ∃ f ∈ assignSubFieldIds base subFields, f.id = id ∧ f.type.admits false w
+  | [], _, _, h, _ => by simp [assignSubFieldIds, subFieldValueOf] at h
+  | _ :: _, _, [], h, _ => by simp [assignSubFieldIds, subFieldValueOf] at h
+  | (_, type) :: subFields, base, v :: values, h, admitted => by
+    simp only [subFieldsAdmit, Bool.and_eq_true, Bool.or_eq_true] at admitted
+    simp only [assignSubFieldIds, subFieldValueOf] at h
+    split at h
+    · obtain rfl := Option.some.inj h
+      refine ⟨_, .head _, by assumption, ?_⟩
+      cases v <;> simp_all [IcebergType.admits, Value.isNull]
+    · obtain ⟨f, mem, rest⟩ := subFieldValueOf_field h admitted.2
+      exact ⟨f, .tail _ mem, rest⟩
+
+theorem subFieldValueOf_null {id : FieldId} {w : Value} : ∀ {fields : List Field},
+    subFieldValueOf id fields (fields.map fun _ => .null) = some w → w = .null ∧ ∃ f ∈ fields, f.id = id
+  | [], h => by simp [subFieldValueOf] at h
+  | field :: fields, h => by
+    simp only [List.map_cons, subFieldValueOf] at h
+    split at h
+    · exact ⟨(Option.some.inj h).symm, field, .head _, by assumption⟩
+    · obtain ⟨null, f, mem, same⟩ := subFieldValueOf_null h
+      exact ⟨null, f, .tail _ mem, same⟩
+
+theorem subFieldValueOf_isSome {id : FieldId} : ∀ {fields : List Field} {values : List Value},
+    fields.length = values.length → (∃ f ∈ fields, f.id = id) → (subFieldValueOf id fields values).isSome
+  | [], _, _, ⟨_, h, _⟩ => by cases h
+  | _ :: _, [], length, _ => by simp at length
+  | field :: fields, v :: values, length, ⟨f, mem, same⟩ => by
+    simp only [subFieldValueOf]
+    split
+    · rfl
+    · rename_i other
+      rcases List.mem_cons.mp mem with rfl | mem
+      · exact absurd same other
+      · exact subFieldValueOf_isSome (by simpa using length) ⟨f, mem, same⟩
+
+theorem subFieldsAdmit_length {subFields : List (String × PrimitiveType)} {base : FieldId} : ∀ {values : List Value},
+    subFieldsAdmit subFields values → (assignSubFieldIds base subFields).length = values.length := by
+  induction subFields generalizing base with
+  | nil => intro values h; cases values <;> simp_all [subFieldsAdmit, assignSubFieldIds]
+  | cons _ _ ih =>
+    intro values h
+    cases values with
+    | nil => simp [subFieldsAdmit] at h
+    | cons _ values =>
+      simp only [subFieldsAdmit, Bool.and_eq_true] at h
+      simp [assignSubFieldIds, ih h.2]
+
+theorem subField_primitive {field : Field} : ∀ {subFields : List (String × PrimitiveType)} {base : FieldId},
+    field ∈ assignSubFieldIds base subFields → ∃ type, field.type = .primitive type
+  | (_, type) :: subFields, _, mem => by
+    simp only [assignSubFieldIds, List.mem_cons] at mem
+    rcases mem with rfl | mem
+    · exact ⟨type, rfl⟩
+    · exact subField_primitive mem
+
+/-- Sub-fields are identified by their offsets, starting at `1`. -/
+theorem subField_offset {id : FieldId} : ∀ {subFields : List (String × PrimitiveType)} {base : FieldId},
+    (∃ field ∈ assignSubFieldIds base subFields, field.id = id) ↔ ∃ i < subFields.length, id = base + (i + 1)
+  | [], _ => by simp [assignSubFieldIds]
+  | (_, type) :: subFields, base => by
+    simp only [assignSubFieldIds, List.mem_cons, exists_eq_or_imp, subField_offset, List.length_cons]
+    constructor
+    · rintro (rfl | ⟨i, hi, rfl⟩)
+      · exact ⟨0, by omega, rfl⟩
+      · exact ⟨i + 1, by omega, Nat.add_right_comm base 1 (i + 1)⟩
+    · rintro ⟨i, hi, rfl⟩
+      cases i with
+      | zero => exact .inl rfl
+      | succ i => exact .inr ⟨i, by omega, (Nat.add_right_comm base 1 (i + 1)).symm⟩
+
+theorem file_nestedFields {fieldId : FieldId} {singleValued nullable : Bool} {f : NestedField} :
+    f ∈ IcebergType.file.nestedFields fieldId singleValued nullable ↔
+      ∃ field ∈ fileFields fieldId, f = ⟨field, singleValued, true⟩ := by
+  simp [IcebergType.nestedFields, eq_comm]
+
+/-! ### Nested fields -/
+
 mutual
 
 /-- A value that is found belongs to the type of its field. -/
-theorem valueOf_field (id : FieldId) (w : Value) (nullable : Bool) : ∀ (type : IcebergType) (v : Value),
-    type.valueOf id v = some w → type.admits false v →
-      ∃ f ∈ type.nestedFields true nullable, f.singleValued ∧ f.field.id = id ∧ f.field.type.admits false w
-  | .struct fields, v, h, admitted => by
+theorem valueOf_field (id : FieldId) (w : Value) (nullable : Bool) : ∀ (fieldId : FieldId) (type : IcebergType)
+    (v : Value), type.valueOf id fieldId v = some w → type.admits false v →
+      ∃ f ∈ type.nestedFields fieldId true nullable, f.singleValued ∧ f.field.id = id ∧ f.field.type.admits false w
+  | fieldId, .file, v, h, admitted => by
+    cases v <;> simp only [IcebergType.valueOf, reduceCtorEq] at h
+    · obtain ⟨rfl, f, mem, same⟩ := subFieldValueOf_null h
+      exact ⟨_, file_nestedFields.mpr ⟨f, mem, rfl⟩, rfl, same, by rw [admits_null]; rfl⟩
+    · obtain ⟨f, mem, same, admitted⟩ := subFieldValueOf_field h admitted
+      exact ⟨_, file_nestedFields.mpr ⟨f, mem, rfl⟩, rfl, same, admitted⟩
+  | _, .struct fields, v, h, admitted => by
     cases v <;> simp only [IcebergType.valueOf, reduceCtorEq] at h
     · exact fieldValueOf_field id w nullable fields _ h (nullableFields_null fields)
     · exact fieldValueOf_field id w nullable fields _ h (nullableFields_of_admit admitted)
-  | .primitive _, _, h, _ | .variant, _, h, _ | .list .., _, h, _ | .map .., _, h, _ => by
+  | _, .primitive _, _, h, _ | _, .variant, _, h, _ | _, .list .., _, h, _ | _, .map .., _, h, _ => by
     simp [IcebergType.valueOf] at h
 
 theorem fieldValueOf_field (id : FieldId) (w : Value) (nullable : Bool) : ∀ (fields : List Field) (values : List Value),
@@ -167,11 +255,11 @@ theorem fieldValueOf_field (id : FieldId) (w : Value) (nullable : Bool) : ∀ (f
     split at h
     · obtain rfl := Option.some.inj h
       exact ⟨_, .inl rfl, rfl, by assumption, hv⟩
-    · cases nested : type.valueOf id v with
+    · cases nested : type.valueOf id fieldId v with
       | some x =>
         rw [nested, Option.some_or] at h
         obtain rfl := Option.some.inj h
-        obtain ⟨f, mem, rest⟩ := valueOf_field id x (nullable || !required) type v nested hv
+        obtain ⟨f, mem, rest⟩ := valueOf_field id x (nullable || !required) fieldId type v nested hv
         exact ⟨f, .inr (.inl mem), rest⟩
       | none =>
         rw [nested, Option.none_or] at h
@@ -182,58 +270,66 @@ end
 
 mutual
 
-theorem nested_not_singleValued (nullable : Bool) : ∀ (type : IcebergType), ∀ f ∈ type.nestedFields false nullable,
-    f.singleValued = false
-  | .primitive _, _, h | .variant, _, h => by simp [IcebergType.nestedFields] at h
-  | .struct fields, f, h => structFields_not_singleValued nullable fields f h
-  | .list _ _ element, f, h => by
+theorem nested_not_singleValued (nullable : Bool) : ∀ (fieldId : FieldId) (type : IcebergType),
+    ∀ f ∈ type.nestedFields fieldId false nullable, f.singleValued = false
+  | _, .primitive _, _, h | _, .variant, _, h => by simp [IcebergType.nestedFields] at h
+  | _, .file, _, h => by obtain ⟨_, _, rfl⟩ := file_nestedFields.mp h; rfl
+  | _, .struct fields, f, h => structFields_not_singleValued nullable fields f h
+  | _, .list id _ element, f, h => by
     simp only [IcebergType.nestedFields, List.mem_cons] at h
     rcases h with rfl | h
     · rfl
-    · exact nested_not_singleValued _ element f h
-  | .map _ key _ _ value, f, h => by
+    · exact nested_not_singleValued _ id element f h
+  | _, .map keyId key valueId _ value, f, h => by
     simp only [IcebergType.nestedFields, List.cons_append, List.mem_cons, List.mem_append] at h
     rcases h with rfl | h | rfl | h
     · rfl
-    · exact nested_not_singleValued _ key f h
+    · exact nested_not_singleValued _ keyId key f h
     · rfl
-    · exact nested_not_singleValued _ value f h
+    · exact nested_not_singleValued _ valueId value f h
 
 theorem structFields_not_singleValued (nullable : Bool) : ∀ (fields : List Field),
     ∀ f ∈ structFields false nullable fields, f.singleValued = false
   | [], _, h => by simp [structFields] at h
-  | ⟨_, _, _, type⟩ :: fields, f, h => by
+  | ⟨id, _, _, type⟩ :: fields, f, h => by
     simp only [structFields, List.cons_append, List.mem_cons, List.mem_append] at h
     rcases h with rfl | h | h
     · rfl
-    · exact nested_not_singleValued _ type f h
+    · exact nested_not_singleValued _ id type f h
     · exact structFields_not_singleValued _ fields f h
 
 end
 
 /-- Fields that are nested in a list or map do not have one value. -/
 theorem list_map_not_singleValued {type : IcebergType} (not_struct : ∀ fields, type ≠ .struct fields)
-    (nullable : Bool) : ∀ f ∈ type.nestedFields true nullable, f.singleValued = false := by
+    (not_file : type ≠ .file) (fieldId : FieldId) (nullable : Bool) :
+    ∀ f ∈ type.nestedFields fieldId true nullable, f.singleValued = false := by
   intro f h
   cases type with
   | struct fields => exact absurd rfl (not_struct fields)
+  | file => exact absurd rfl not_file
   | primitive | variant => simp [IcebergType.nestedFields] at h
-  | list => exact nested_not_singleValued nullable (.list ..) f h
-  | map => exact nested_not_singleValued nullable (.map ..) f h
+  | list => exact nested_not_singleValued nullable fieldId (.list ..) f h
+  | map => exact nested_not_singleValued nullable fieldId (.map ..) f h
 
 mutual
 
 /-- A field that is not nested in a list or map has a value. -/
-theorem valueOf_isSome (id : FieldId) (nullable : Bool) : ∀ (type : IcebergType) (v : Value),
-    (∃ f ∈ type.nestedFields true nullable, f.singleValued ∧ f.field.id = id) → type.admits false v →
-      (type.valueOf id v).isSome
-  | .struct fields, v, h, admitted => by
+theorem valueOf_isSome (id : FieldId) (nullable : Bool) : ∀ (fieldId : FieldId) (type : IcebergType) (v : Value),
+    (∃ f ∈ type.nestedFields fieldId true nullable, f.singleValued ∧ f.field.id = id) → type.admits false v →
+      (type.valueOf id fieldId v).isSome
+  | fieldId, .file, v, ⟨_, h, _, same⟩, admitted => by
+    obtain ⟨field, mem, rfl⟩ := file_nestedFields.mp h
+    cases v <;> simp only [IcebergType.admits, Bool.false_eq_true] at admitted
+    · exact subFieldValueOf_isSome (by simp) ⟨field, mem, same⟩
+    · exact subFieldValueOf_isSome (subFieldsAdmit_length admitted) ⟨field, mem, same⟩
+  | _, .struct fields, v, h, admitted => by
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true] at admitted
     · exact fieldValueOf_isSome id nullable fields _ h (nullableFields_null fields)
     · exact fieldValueOf_isSome id nullable fields _ h (nullableFields_of_admit admitted)
-  | .primitive _, _, ⟨f, h, single, _⟩, _ | .variant, _, ⟨f, h, single, _⟩, _ | .list .., _, ⟨f, h, single, _⟩, _
-  | .map .., _, ⟨f, h, single, _⟩, _ => by
-    rw [list_map_not_singleValued (by simp) nullable f h] at single; cases single
+  | fieldId, .primitive _, _, ⟨f, h, single, _⟩, _ | fieldId, .variant, _, ⟨f, h, single, _⟩, _
+  | fieldId, .list .., _, ⟨f, h, single, _⟩, _ | fieldId, .map .., _, ⟨f, h, single, _⟩, _ => by
+    rw [list_map_not_singleValued (by simp) (by simp) fieldId nullable f h] at single; cases single
 
 theorem fieldValueOf_isSome (id : FieldId) (nullable : Bool) : ∀ (fields : List Field) (values : List Value),
     (∃ f ∈ structFields true nullable fields, f.singleValued ∧ f.field.id = id) → NullableFields fields values →
@@ -249,7 +345,7 @@ theorem fieldValueOf_isSome (id : FieldId) (nullable : Bool) : ∀ (fields : Lis
       rw [Option.isSome_or, Bool.or_eq_true]
       rcases h with rfl | h | h
       · exact absurd hid other
-      · exact .inl (valueOf_isSome id _ type v ⟨f, h, single, hid⟩ hv)
+      · exact .inl (valueOf_isSome id _ fieldId type v ⟨f, h, single, hid⟩ hv)
       · exact .inr (fieldValueOf_isSome id _ fields values ⟨f, h, single, hid⟩ hvs)
 
 end

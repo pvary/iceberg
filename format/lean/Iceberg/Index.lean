@@ -48,9 +48,14 @@ The specification is modeled as follows:
 The model takes the following for granted. A theorem says nothing about an index for which one of them does not hold:
 
 * All engines compare and promote values in the same way.
+* Values belong to their declared types: the values of a source row to the types of the table schema (`Row.Conforms`),
+  and the result of an expression to its result type (`LawfulExpressionLanguage`). Theorems that need this have it as a
+  condition.
 * A snapshot ID always identifies the same rows and schema, and is not reused after the snapshot expires.
 * Where the specification says that a file name or an `extract-id` must be unique, it is also not reused after the file
   is deleted or the extract is removed.
+* A file has only one location. Two locations that differ after they are resolved, such as `s3://b/x` and `s3a://b/x`,
+  are different files. Otherwise, a file could be deleted while an extract references it by its other location.
 * Files are read as they were written, and are not deleted while a reader uses them.
 * A commit succeeds only if all files that the new index metadata references exist at that time.
 
@@ -129,20 +134,36 @@ def sourceField? (identityFields : List IdentityField) (source : Schema) (column
 def sourceChild? (identityFields : List IdentityField) (fields : List Field) (columnId : FieldId) : Option Field :=
   fields.find? fun field => isMapped identityFields field.id columnId
 
+/-- Whether a column has the type `file`. -/
+def isFileColumn (schema : Schema) (columnId : FieldId) : Bool :=
+  schema.allFields.any fun nested => nested.field.id == columnId && nested.field.type matches .file
+
+/-- The entries of `identity-fields`, and an entry for each sub-field of a `file` column. These are not part of
+`identity-fields`, because a sub-field maps to the source sub-field with the same offset. -/
+def withSubFields (identityFields : List IdentityField) (schema : Schema) : List IdentityField :=
+  identityFields.flatMap fun identity =>
+    if isFileColumn schema identity.fieldId then
+      identity :: (List.range fileSubFields.length).map fun i =>
+        { sourceId := identity.sourceId + (i + 1), fieldId := identity.fieldId + (i + 1) }
+    else
+      [identity]
+
 mutual
 
-/-- Whether a column type can store the values of a source table field. -/
-def StoresType (identityFields : List IdentityField) : IcebergType → IcebergType → Prop
+/-- Whether a column type can store the values of a source table field. `id` and `sourceId` are the IDs of the column
+and its source field. -/
+def StoresType (identityFields : List IdentityField) (id sourceId : FieldId) : IcebergType → IcebergType → Prop
   | .primitive column, .primitive source => column = source
   | .variant, .variant => True
+  | .file, .file => ∀ i < fileSubFields.length, isMapped identityFields (sourceId + (i + 1)) (id + (i + 1))
   | .struct columns, .struct fields => StoresFields identityFields columns fields
-  | .list id required column, .list sourceId sourceRequired source =>
-    isMapped identityFields sourceId id ∧ (sourceRequired = false → required = false) ∧
-      StoresType identityFields column source
+  | .list elementId required column, .list sourceElementId sourceRequired source =>
+    isMapped identityFields sourceElementId elementId ∧ (sourceRequired = false → required = false) ∧
+      StoresType identityFields elementId sourceElementId column source
   | .map keyId key valueId required value, .map sourceKeyId sourceKey sourceValueId sourceRequired sourceValue =>
-    isMapped identityFields sourceKeyId keyId ∧ StoresType identityFields key sourceKey ∧
+    isMapped identityFields sourceKeyId keyId ∧ StoresType identityFields keyId sourceKeyId key sourceKey ∧
       isMapped identityFields sourceValueId valueId ∧ (sourceRequired = false → required = false) ∧
-        StoresType identityFields value sourceValue
+        StoresType identityFields valueId sourceValueId value sourceValue
   | _, _ => False
 
 /-- Whether every column that is nested in a struct column stores a direct child of the source struct. The source struct
@@ -151,7 +172,7 @@ def StoresFields (identityFields : List IdentityField) : List Field → List Fie
   | [], _ => True
   | ⟨id, _, required, type⟩ :: columns, fields =>
     (∃ field, sourceChild? identityFields fields id = some field ∧ (field.required = false → required = false) ∧
-      StoresType identityFields type field.type) ∧ StoresFields identityFields columns fields
+      StoresType identityFields id field.id type field.type) ∧ StoresFields identityFields columns fields
 
 end
 
@@ -165,7 +186,7 @@ ID, so their names do not matter. -/
 def MatchesSource (identityFields : List IdentityField) (source extractSchema : Schema) : Prop :=
   ∀ column ∈ extractSchema.fields, match sourceField? identityFields source column.id with
     | some nested => (nested.nullable → column.required = false) ∧
-        StoresType identityFields column.type nested.field.type
+        StoresType (withSubFields identityFields extractSchema) column.id nested.field.id column.type nested.field.type
     | none => StoresMetadataColumn identityFields column
 
 mutual
@@ -175,6 +196,7 @@ def TypeEvolvesTo : IcebergType → IcebergType → Prop
   | .primitive old, .primitive new => IcebergType.WidensTo (.primitive old) (.primitive new)
   | .primitive .unknown, .variant => True
   | .variant, .variant => True
+  | .file, .file => True
   | .struct old, .struct new => FieldsEvolveTo old new
   | .list oldId oldRequired old, .list newId newRequired new =>
     newId = oldId ∧ (newRequired = true → oldRequired = true) ∧ TypeEvolvesTo old new
@@ -292,9 +314,9 @@ structure WellFormed (metadata : IndexMetadata Expr) : Prop where
   schema_ids_unique : (metadata.schemas.map (·.schemaId)).Nodup
   schemas_well_formed : ∀ schema ∈ metadata.schemas, schema.WellFormed
   schemas_evolve : metadata.schemas.Pairwise SchemaEvolvesTo
-  /-- Every field is an identity column, including nested fields. -/
+  /-- Every field is an identity column, including nested fields and the sub-fields of a `file`. -/
   columns_are_identity_columns : ∀ schema ∈ metadata.schemas,
-    (schema.allFields.map (·.field.id)).Perm (metadata.identityFields.map (·.fieldId))
+    (schema.allFields.map (·.field.id)).Perm ((withSubFields metadata.identityFields schema).map (·.fieldId))
 
   -- Stats-only fields
   stats_field_ids_unique : (metadata.statsFields.map (·.fieldId)).Nodup
@@ -308,8 +330,7 @@ structure WellFormed (metadata : IndexMetadata Expr) : Prop where
     ∃ type, ExpressionLanguage.resultType schema field.expr = some type ∧ type.WidensTo field.dataType
   stats_expr_pure : ∀ field ∈ metadata.statsFields, ExpressionLanguage.Pure field.expr
   stats_expr_references : ∀ field ∈ metadata.statsFields, ∀ reference ∈ ExpressionLanguage.references field.expr,
-    ∃ identity ∈ metadata.identityFields, reference = .id identity.fieldId ∧
-      ∀ schema ∈ metadata.schemas, (schema.singleValuedField? identity.fieldId).isSome
+    ∃ id, reference = .id id ∧ ∀ schema ∈ metadata.schemas, (schema.singleValuedField? id).isSome
 
   -- Ordering key
   ordering_key_nonempty : metadata.orderingKey ≠ []
@@ -468,7 +489,8 @@ def orderingKey? (context : Context Expr) (metadata : IndexMetadata Expr) (schem
 def indexEntry? (metadata : IndexMetadata Expr) (source schema : Schema) (row : Row) : Option IndexEntry :=
   schema.fields.mapM fun column =>
     match sourceField? metadata.identityFields source column.id with
-    | some nested => storedValue? metadata.identityFields column.type nested.field.type (row nested.field.id)
+    | some nested =>
+      storedValue? (withSubFields metadata.identityFields schema) column.type nested.field.type (row nested.field.id)
     | none => (metadata.identityFields.find? (·.fieldId == column.id)).map fun identity => row identity.sourceId
 
 /-- The index entries of all live rows of a snapshot. -/

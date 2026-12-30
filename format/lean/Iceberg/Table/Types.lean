@@ -79,6 +79,8 @@ mutual
 inductive IcebergType where
   | primitive (type : PrimitiveType)
   | variant
+  /-- The sub-fields are not part of the schema, see `fileFields`. -/
+  | file
   | struct (fields : List Field)
   | list (elementId : FieldId) (elementRequired : Bool) (element : IcebergType)
   | map (keyId : FieldId) (key : IcebergType) (valueId : FieldId) (valueRequired : Bool) (value : IcebergType)
@@ -95,7 +97,21 @@ structure Schema where
   schemaId : Nat
   fields : List Field
 
-/-- A field at any nesting level of a schema. List elements, map keys, and map values are fields. -/
+/-- The names and types of the sub-fields of a `file`, in the order of their ID offsets. Every sub-field can be null. -/
+def fileSubFields : List (String × PrimitiveType) := [
+  ("uri", .string), ("offset", .long), ("size", .long), ("content_type", .string), ("checksum", .string),
+  ("inline", .binary)]
+
+/-- Assigns consecutive field IDs after `id` to sub-fields. -/
+def assignSubFieldIds (id : FieldId) : List (String × PrimitiveType) → List Field
+  | [] => []
+  | (name, type) :: rest => ⟨id + 1, name, false, .primitive type⟩ :: assignSubFieldIds (id + 1) rest
+
+/-- The sub-fields of the `file` field with an ID. Their IDs are assigned by offset from the ID of the field. -/
+def fileFields (id : FieldId) : List Field := assignSubFieldIds id fileSubFields
+
+/-- A field at any nesting level of a schema. List elements, map keys, map values, and the sub-fields of a `file` are
+fields. -/
 structure NestedField where
   field : Field
   /-- Whether the field is not nested in a list or map, so that it has one value per row. -/
@@ -105,23 +121,25 @@ structure NestedField where
 
 mutual
 
-def IcebergType.nestedFields (singleValued nullable : Bool) : IcebergType → List NestedField
+/-- The fields that are nested in a type. `fieldId` is the ID of the field that has the type. -/
+def IcebergType.nestedFields (fieldId : FieldId) (singleValued nullable : Bool) : IcebergType → List NestedField
   | .primitive _ => []
   | .variant => []
+  | .file => (fileFields fieldId).map fun field => ⟨field, singleValued, true⟩
   | .struct fields => structFields singleValued nullable fields
   | .list id required element =>
     ⟨⟨id, "element", required, element⟩, false, nullable || !required⟩
-      :: element.nestedFields false (nullable || !required)
+      :: element.nestedFields id false (nullable || !required)
   | .map keyId key valueId required value =>
-    ⟨⟨keyId, "key", true, key⟩, false, nullable⟩ :: key.nestedFields false nullable
+    ⟨⟨keyId, "key", true, key⟩, false, nullable⟩ :: key.nestedFields keyId false nullable
       ++ ⟨⟨valueId, "value", required, value⟩, false, nullable || !required⟩
-      :: value.nestedFields false (nullable || !required)
+      :: value.nestedFields valueId false (nullable || !required)
 
 def structFields (singleValued nullable : Bool) : List Field → List NestedField
   | [] => []
   | ⟨id, name, required, type⟩ :: rest =>
     ⟨⟨id, name, required, type⟩, singleValued, nullable || !required⟩
-      :: type.nestedFields singleValued (nullable || !required)
+      :: type.nestedFields id singleValued (nullable || !required)
       ++ structFields singleValued nullable rest
 
 end
@@ -237,6 +255,12 @@ def PrimitiveType.admits : PrimitiveType → Value → Bool
   | .geography _ _, .encoded _ => true
   | _, _ => false
 
+/-- Whether the values of sub-fields belong to their types. -/
+def subFieldsAdmit : List (String × PrimitiveType) → List Value → Bool
+  | [], [] => true
+  | (_, type) :: rest, v :: values => (v.isNull || type.admits v) && subFieldsAdmit rest values
+  | _, _ => false
+
 mutual
 
 /-- Whether a value belongs to a type. `null` belongs to a type only if the type is used by an optional field. -/
@@ -244,6 +268,7 @@ def IcebergType.admits (required : Bool) : IcebergType → Value → Bool
   | _, .null => !required
   | .primitive type, v => type.admits v
   | .variant, .encoded _ => true
+  | .file, .struct values => subFieldsAdmit fileSubFields values
   | .struct fields, .struct values => fieldsAdmit fields values
   | .list _ elementRequired element, .list values => values.all (element.admits elementRequired)
   | .map _ key _ valueRequired value, .map keys values =>
@@ -257,17 +282,25 @@ def fieldsAdmit : List Field → List Value → Bool
 
 end
 
+/-- The value of a sub-field. -/
+def subFieldValueOf (id : FieldId) : List Field → List Value → Option Value
+  | field :: fields, v :: values => if field.id = id then some v else subFieldValueOf id fields values
+  | _, _ => none
+
 mutual
 
-/-- The value of a field that is reached from a value through structs only. A field of a null struct is null. -/
-def IcebergType.valueOf (id : FieldId) : IcebergType → Value → Option Value
+/-- The value of a field that is reached from a value through structs and files only. A field of a null struct or file
+is null. `fieldId` is the ID of the field that has the type. -/
+def IcebergType.valueOf (id fieldId : FieldId) : IcebergType → Value → Option Value
   | .struct fields, .struct values => fieldValueOf id fields values
   | .struct fields, .null => fieldValueOf id fields (fields.map fun _ => .null)
+  | .file, .struct values => subFieldValueOf id (fileFields fieldId) values
+  | .file, .null => subFieldValueOf id (fileFields fieldId) ((fileFields fieldId).map fun _ => .null)
   | _, _ => none
 
 def fieldValueOf (id : FieldId) : List Field → List Value → Option Value
   | ⟨fieldId, _, _, type⟩ :: fields, v :: values =>
-    if fieldId = id then some v else (type.valueOf id v).or (fieldValueOf id fields values)
+    if fieldId = id then some v else (type.valueOf id fieldId v).or (fieldValueOf id fields values)
   | _, _ => none
 
 end
@@ -303,6 +336,7 @@ def IcebergType.promote : IcebergType → IcebergType → Value → Option Value
   | _, _, .null => some .null
   | .primitive source, .primitive target, v => source.promote target v
   | .variant, .variant, v => some v
+  | .file, .file, v => some v
   | .struct source, .struct target, .struct values => (promoteFields source target values).map .struct
   | .list _ _ source, .list _ _ target, .list values => (values.mapM (source.promote target)).map .list
   | .map _ sourceKey _ _ sourceValue, .map _ targetKey _ _ targetValue, .map keys values => do

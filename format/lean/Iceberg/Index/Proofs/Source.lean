@@ -25,7 +25,8 @@ import Iceberg.Index.Proofs.Evolution
 * Every live row has an index entry that conforms to the extract schema: `row_has_entry`.
 * The index stores the values of source fields as is, except that structs have only their mapped fields: `stored_same`.
   A null struct is stored as null: `null_found_as_null`.
-* A reader finds the value of every source field by ID, including fields nested in a struct: `source_field_found_by_id`.
+* A reader finds the value of every source field by ID, including fields nested in a struct and the sub-fields of a
+  `file`: `source_field_found_by_id`.
 * The order of `identity-fields` has no meaning: `matchesSource_perm`, `indexEntry_perm`.
 * The same holds for fields nested in a list or map, which can have several values: `nested_values_found_by_id`.
 -/
@@ -53,7 +54,7 @@ theorem metadataColumn_reserved : ∀ column ∈ metadataColumns, maxFieldId < c
 
 /-- What a source row has for a field: a value of its type, and matching values for its nested fields. -/
 def HasField (row : Row) (field : Field) (required : Bool) : Prop :=
-  field.type.admits required (row field.id) ∧ row.ConformsNested field.type (row field.id)
+  field.type.admits required (row field.id) ∧ row.ConformsNested field.id field.type (row field.id)
 
 theorem conforms_field {row : Row} : ∀ {fields : List Field}, row.ConformsFields fields → ∀ field ∈ fields,
     HasField row field field.required
@@ -64,29 +65,49 @@ theorem conforms_field {row : Row} : ∀ {fields : List Field}, row.ConformsFiel
     · exact conforms_field h.2.2 field mem
 
 theorem null_field {row : Row} : ∀ {fields : List Field}, row.NullFields fields → ∀ field ∈ fields,
-    row field.id = .null ∧ row.ConformsNested field.type .null
+    row field.id = .null ∧ row.ConformsNested field.id field.type .null
   | ⟨_, _, _, _⟩ :: _, h, field, mem => by
     simp only [Row.NullFields] at h
     rcases List.mem_cons.mp mem with rfl | mem
     · exact ⟨h.1, h.2.1⟩
     · exact null_field h.2.2 field mem
 
+theorem subFields_admit {value : Field → Value} : ∀ {subFields : List (String × PrimitiveType)} {base : FieldId},
+    subFieldsAdmit subFields ((assignSubFieldIds base subFields).map value) →
+      ∀ field ∈ assignSubFieldIds base subFields, field.type.admits false (value field)
+  | (_, type) :: subFields, base, h, field, mem => by
+    simp only [assignSubFieldIds, List.map_cons, subFieldsAdmit, Bool.and_eq_true, Bool.or_eq_true] at h
+    simp only [assignSubFieldIds, List.mem_cons] at mem
+    rcases mem with rfl | mem
+    · revert h
+      cases value _ <;> simp_all [IcebergType.admits, Value.isNull]
+    · exact subFields_admit h.2 field mem
+
 mutual
 
 /-- A row has a value for every field that is not nested in a list or map. -/
-theorem nested_has_field {row : Row} (nullable : Bool) : ∀ (type : IcebergType) (v : Value),
-    type.admits (!nullable) v → row.ConformsNested type v →
-      ∀ f ∈ type.nestedFields true nullable, f.singleValued → HasField row f.field (!f.nullable)
-  | .struct fields, v, admitted, h => by
+theorem nested_has_field {row : Row} (nullable : Bool) : ∀ (fieldId : FieldId) (type : IcebergType) (v : Value),
+    type.admits (!nullable) v → row.ConformsNested fieldId type v →
+      ∀ f ∈ type.nestedFields fieldId true nullable, f.singleValued → HasField row f.field (!f.nullable)
+  | fieldId, .file, v, admitted, h => by
+    intro f mem _
+    obtain ⟨field, sub_field, rfl⟩ := file_nestedFields.mp mem
+    obtain ⟨type, primitive⟩ := subField_primitive sub_field
+    refine ⟨?_, by simp [primitive, Row.ConformsNested]⟩
+    cases v <;> simp only [IcebergType.admits, Bool.false_eq_true, Row.ConformsNested] at admitted h
+    · rw [h field sub_field, admits_null]; rfl
+    · subst h; exact subFields_admit admitted field sub_field
+  | _, .struct fields, v, admitted, h => by
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true, Bool.not_not] at admitted
     · subst admitted
       simp only [Row.ConformsNested] at h
       exact null_has_field fields h
     · simp only [Row.ConformsNested] at h
       exact fields_have_field nullable fields h.2
-  | .primitive _, _, _, _ | .variant, _, _, _ | .list .., _, _, _ | .map .., _, _, _ => by
+  | fieldId, .primitive _, _, _, _ | fieldId, .variant, _, _, _ | fieldId, .list .., _, _, _
+  | fieldId, .map .., _, _, _ => by
     intro f mem single
-    rw [list_map_not_singleValued (by simp) nullable f mem] at single; cases single
+    rw [list_map_not_singleValued (by simp) (by simp) fieldId nullable f mem] at single; cases single
 
 theorem fields_have_field {row : Row} (nullable : Bool) : ∀ (fields : List Field), row.ConformsFields fields →
     ∀ f ∈ structFields true nullable fields, f.singleValued → HasField row f.field (!f.nullable)
@@ -98,7 +119,7 @@ theorem fields_have_field {row : Row} (nullable : Bool) : ∀ (fields : List Fie
     simp only [structFields, List.cons_append, List.mem_cons, List.mem_append] at mem
     rcases mem with rfl | mem | mem
     · exact ⟨admitted, h.2.1⟩
-    · exact nested_has_field _ type (row id) admitted h.2.1 f mem single
+    · exact nested_has_field _ id type (row id) admitted h.2.1 f mem single
     · exact fields_have_field nullable fields h.2.2 f mem single
 
 theorem null_has_field {row : Row} : ∀ (fields : List Field), row.NullFields fields →
@@ -109,7 +130,7 @@ theorem null_has_field {row : Row} : ∀ (fields : List Field), row.NullFields f
     simp only [structFields, List.cons_append, List.mem_cons, List.mem_append, Bool.true_or] at mem
     rcases mem with rfl | mem | mem
     · exact ⟨by simp only [h.1, admits_null]; rfl, by simp only [h.1]; exact h.2.1⟩
-    · exact nested_has_field true type .null (by rw [admits_null]; rfl) h.2.1 f mem single
+    · exact nested_has_field true id type .null (by rw [admits_null]; rfl) h.2.1 f mem single
     · exact null_has_field fields h.2.2 f mem single
 
 end
@@ -162,6 +183,14 @@ theorem zip_find_field {p : Field → Bool} : ∀ {fields : List Field} {values 
     · obtain rfl := Option.some.inj found; rfl
     · exact zip_find_field found
 
+theorem mem_withSubFields {identityFields : List IdentityField} {schema : Schema} {identity : IdentityField}
+    (mem : identity ∈ identityFields) : identity ∈ withSubFields identityFields schema := by
+  refine List.mem_flatMap.mpr ⟨identity, mem, ?_⟩
+  split <;> simp
+
+theorem withSubFields_perm {ids ids' : List IdentityField} (perm : ids'.Perm ids) (schema : Schema) :
+    (withSubFields ids' schema).Perm (withSubFields ids schema) := perm.flatMap_right _
+
 /-! ## Storing source values -/
 
 theorem children_stored {identityFields : List IdentityField} {children : List (Field × Value)} :
@@ -180,31 +209,31 @@ theorem children_stored {identityFields : List IdentityField} {children : List (
 mutual
 
 /-- A column can store every value of its source field. -/
-theorem value_stored {identityFields : List IdentityField} : ∀ (column source : IcebergType) (v : Value)
-    (required : Bool), StoresType identityFields column source → source.admits required v →
+theorem value_stored {identityFields : List IdentityField} : ∀ (id sourceId : FieldId) (column source : IcebergType)
+    (v : Value) (required : Bool), StoresType identityFields id sourceId column source → source.admits required v →
       ∃ stored, storedValue? identityFields column source v = some stored ∧ column.admits required stored
-  | .primitive _, source, v, required, stores, admitted => by
+  | _, _, .primitive _, source, v, required, stores, admitted => by
     cases source <;> simp only [StoresType] at stores
     subst stores
     exact ⟨v, by simp [storedValue?], admitted⟩
-  | .variant, source, v, required, stores, admitted => by
+  | _, _, .variant, source, v, required, stores, admitted | _, _, .file, source, v, required, stores, admitted => by
     cases source <;> simp only [StoresType] at stores
     exact ⟨v, by simp [storedValue?], admitted⟩
-  | .struct columns, source, v, required, stores, admitted => by
+  | _, _, .struct columns, source, v, required, stores, admitted => by
     cases source <;> simp only [StoresType] at stores
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true] at admitted
     · exact ⟨.null, by simp [storedValue?], by rw [admits_null]; exact admitted⟩
     · obtain ⟨values, stored, admitted'⟩ := children_stored (columns_store columns _ _ stores admitted)
       exact ⟨.struct values, by simp [storedValue?, stored], admitted'⟩
-  | .list _ elementRequired column, source, v, required, stores, admitted => by
+  | _, _, .list _ elementRequired column, source, v, required, stores, admitted => by
     cases source <;> simp only [StoresType] at stores
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true, List.all_eq_true] at admitted
     · exact ⟨.null, by simp [storedValue?], by rw [admits_null]; exact admitted⟩
     · obtain ⟨elements, stored, _, admitted'⟩ := mapM_readable fun v mem =>
-        have ⟨v', stored, admitted'⟩ := value_stored column _ v _ stores.2.2 (admitted v mem)
+        have ⟨v', stored, admitted'⟩ := value_stored _ _ column _ v _ stores.2.2 (admitted v mem)
         ⟨v', stored, admits_weaker admitted' stores.2.1⟩
       exact ⟨.list elements, by simp [storedValue?, stored], admitted'⟩
-  | .map _ key _ valueRequired value, source, v, required, stores, admitted => by
+  | _, _, .map _ key _ valueRequired value, source, v, required, stores, admitted => by
     cases source <;> simp only [StoresType] at stores
     cases v <;> simp only [IcebergType.admits, Bool.false_eq_true, Bool.and_eq_true, List.all_eq_true,
       beq_iff_eq] at admitted
@@ -212,9 +241,9 @@ theorem value_stored {identityFields : List IdentityField} : ∀ (column source 
     · obtain ⟨⟨same_length, keys_admitted⟩, values_admitted⟩ := admitted
       obtain ⟨_, stores_key, _, optional, stores_value⟩ := stores
       obtain ⟨keys, stored, length, admitted⟩ := mapM_readable fun v mem =>
-        value_stored key _ v true stores_key (keys_admitted v mem)
+        value_stored _ _ key _ v true stores_key (keys_admitted v mem)
       obtain ⟨values, stored', length', admitted'⟩ := mapM_readable fun v mem =>
-        have ⟨v', stored, admitted'⟩ := value_stored value _ v _ stores_value (values_admitted v mem)
+        have ⟨v', stored, admitted'⟩ := value_stored _ _ value _ v _ stores_value (values_admitted v mem)
         ⟨v', stored, admits_weaker admitted' optional⟩
       refine ⟨.map keys values, by simp [storedValue?, stored, stored'], ?_⟩
       simp only [IcebergType.admits, Bool.and_eq_true, beq_iff_eq]
@@ -229,7 +258,7 @@ theorem columns_store {identityFields : List IdentityField} : ∀ (columns field
     rcases List.mem_cons.mp mem with rfl | mem
     · obtain ⟨field, found, optional, stores_type⟩ := stores.1
       obtain ⟨v, found, field_admitted⟩ := zip_find found admitted
-      obtain ⟨v', stored, admitted'⟩ := value_stored type field.type v field.required stores_type field_admitted
+      obtain ⟨v', stored, admitted'⟩ := value_stored _ _ type field.type v field.required stores_type field_admitted
       exact ⟨_, v', found, stored, admits_weaker admitted' optional⟩
     · exact columns_store columns fields values stores.2 admitted column mem
 
@@ -257,7 +286,8 @@ theorem row_has_entry (unique : (metadata.identityFields.map (·.fieldId)).Nodup
     ∃ entry, indexEntry? metadata source schema row = some entry ∧ fieldsAdmit schema.fields entry := by
   have stores (column : Field) (hc : column ∈ schema.fields) : ∃ v,
       (match sourceField? metadata.identityFields source column.id with
-        | some nested => storedValue? metadata.identityFields column.type nested.field.type (row nested.field.id)
+        | some nested => storedValue? (withSubFields metadata.identityFields schema) column.type nested.field.type
+          (row nested.field.id)
         | none => (metadata.identityFields.find? (·.fieldId == column.id)).map fun identity =>
           row identity.sourceId) = some v ∧ column.type.admits column.required v := by
     have matching := matching column hc
@@ -265,7 +295,7 @@ theorem row_has_entry (unique : (metadata.identityFields.map (·.fieldId)).Nodup
     · rename_i nested found
       obtain ⟨mem, single, _⟩ := sourceField_mapped found
       have admitted := (fields_have_field false source.fields conforms.table_fields nested mem single).1
-      obtain ⟨v, stored, admitted'⟩ := value_stored column.type _ _ _ matching.2 admitted
+      obtain ⟨v, stored, admitted'⟩ := value_stored _ _ column.type _ _ _ matching.2 admitted
       rw [found]
       exact ⟨v, stored, admits_weaker admitted' fun h => matching.1 (by simpa using h)⟩
     · rename_i not_found
@@ -346,7 +376,7 @@ theorem stored_same {identityFields : List IdentityField} : ∀ (column source :
         | (obtain ⟨_, hk, _, hv, rfl⟩ := h
            simpa only [SameValue] using ⟨sameValues_of_mapM hk fun v v' => stored_same key _ v v',
              sameValues_of_mapM hv fun v v' => stored_same value _ v v'⟩)
-  | .primitive _, _, _, _, h | .variant, _, _, _, h => by
+  | .primitive _, _, _, _, h | .variant, _, _, _, h | .file, _, _, _, h => by
     simp only [storedValue?, Option.some.injEq] at h
     subst h; exact sameValue_self _
 
@@ -365,14 +395,45 @@ theorem zip_map {α β : Type} (f : α → β) : ∀ l : List α, l.zip (l.map f
   | [] => rfl
   | a :: l => by simp [zip_map f l]
 
+/-- A sub-field is found at its offset. -/
+theorem subField_found {id : FieldId} {w : Value} {value : FieldId → Value} :
+    ∀ {subFields : List (String × PrimitiveType)} {base sourceBase : FieldId},
+      subFieldValueOf id (assignSubFieldIds base subFields)
+        ((assignSubFieldIds sourceBase subFields).map fun field => value field.id) = some w →
+          ∃ i < subFields.length, id = base + (i + 1) ∧ w = value (sourceBase + (i + 1))
+  | [], _, _, h => by simp [assignSubFieldIds, subFieldValueOf] at h
+  | (_, _) :: subFields, base, sourceBase, h => by
+    simp only [assignSubFieldIds, List.map_cons, subFieldValueOf] at h
+    split at h
+    · rename_i same
+      exact ⟨0, by simp, same.symm, (Option.some.inj h).symm⟩
+    · obtain ⟨i, hi, rfl, rfl⟩ := subField_found h
+      refine ⟨i + 1, by simpa using hi, Nat.add_right_comm base 1 (i + 1), ?_⟩
+      exact congrArg value (Nat.add_right_comm sourceBase 1 (i + 1))
+
 mutual
 
 theorem found_in_type {identityFields : List IdentityField} (unique : (identityFields.map (·.fieldId)).Nodup)
-    {row : Row} (id : FieldId) (w : Value) : ∀ (column source : IcebergType) (v stored : Value),
-      StoresType identityFields column source → row.ConformsNested source v →
-        storedValue? identityFields column source v = some stored → column.valueOf id stored = some w →
-          FoundSource identityFields row id w
-  | .struct columns, source, v, stored, stores, conforms, h, found => by
+    {row : Row} (id : FieldId) (w : Value) : ∀ (columnId sourceId : FieldId) (column source : IcebergType)
+      (v stored : Value), StoresType identityFields columnId sourceId column source →
+        row.ConformsNested sourceId source v → storedValue? identityFields column source v = some stored →
+          column.valueOf id columnId stored = some w → FoundSource identityFields row id w
+  | columnId, sourceId, .file, source, v, stored, stores, conforms, h, found => by
+    cases source <;> simp only [StoresType] at stores
+    simp only [storedValue?, Option.some.injEq] at h
+    subst h
+    cases v <;> simp only [IcebergType.valueOf, Row.ConformsNested, reduceCtorEq] at conforms found
+    · obtain ⟨rfl, field⟩ := subFieldValueOf_null found
+      obtain ⟨i, hi, rfl⟩ := subField_offset.mp field
+      obtain ⟨source_field, mem, same⟩ := subField_offset.mpr ⟨i, hi, rfl⟩
+      refine ⟨_, identity_of_mapped unique (stores i hi), ?_⟩
+      show SameValue _ (row (sourceId + (i + 1)))
+      rw [← same, conforms source_field mem]
+      exact sameValue_self _
+    · subst conforms
+      obtain ⟨i, hi, rfl, rfl⟩ := subField_found found
+      exact ⟨_, identity_of_mapped unique (stores i hi), sameValue_self _⟩
+  | _, _, .struct columns, source, v, stored, stores, conforms, h, found => by
     cases source <;> simp only [StoresType] at stores
     cases v with
     | struct values =>
@@ -391,8 +452,9 @@ theorem found_in_type {identityFields : List IdentityField} (unique : (identityF
       simp only [storedValue?, Option.some.injEq] at h
       subst h
       simp [IcebergType.valueOf] at found
-  | .primitive _, _, _, _, _, _, _, found | .variant, _, _, _, _, _, _, found | .list .., _, _, _, _, _, _, found
-  | .map .., _, _, _, _, _, _, found => by simp [IcebergType.valueOf] at found
+  | _, _, .primitive _, _, _, _, _, _, _, found | _, _, .variant, _, _, _, _, _, _, found
+  | _, _, .list .., _, _, _, _, _, _, found | _, _, .map .., _, _, _, _, _, _, found => by
+    simp [IcebergType.valueOf] at found
 
 theorem found_in_fields {identityFields : List IdentityField} (unique : (identityFields.map (·.fieldId)).Nodup)
     {row : Row} (id : FieldId) (w : Value) : ∀ (columns fields : List Field) (values : List Value),
@@ -419,7 +481,7 @@ theorem found_in_fields {identityFields : List IdentityField} (unique : (identit
       obtain rfl := Option.some.inj found
       exact ⟨_, same ▸ identity_of_mapped unique mapped, stored_same _ _ _ _ stored⟩
     · rcases Option.or_eq_some_iff.mp found with found | ⟨_, found⟩
-      · exact found_in_type unique id w type _ _ v stores_type (conforms_field conforms _ mem).2 stored found
+      · exact found_in_type unique id w _ _ type _ _ v stores_type (conforms_field conforms _ mem).2 stored found
       · exact found_in_fields unique id w columns fields vs stores.2 conforms stored' found
 
 theorem found_in_null {identityFields : List IdentityField} (unique : (identityFields.map (·.fieldId)).Nodup)
@@ -438,28 +500,31 @@ theorem found_in_null {identityFields : List IdentityField} (unique : (identityF
       obtain rfl := Option.some.inj found
       exact ⟨_, same ▸ identity_of_mapped unique mapped, by rw [field_null]; exact sameValue_self _⟩
     · rcases Option.or_eq_some_iff.mp found with found | ⟨_, found⟩
-      · exact found_in_type unique id w type field.type .null .null stores_type nested
+      · exact found_in_type unique id w _ _ type field.type .null .null stores_type nested
           (by cases type <;> cases field.type <;> simp [storedValue?]) found
       · exact found_in_null unique id w columns fields stores.2 null found
 
 end
 
-theorem found_in_entry {identityFields : List IdentityField} (unique : (identityFields.map (·.fieldId)).Nodup)
+theorem found_in_entry {identityFields all : List IdentityField} (subset : ∀ identity ∈ identityFields, identity ∈ all)
+    (unique_ids : (identityFields.map (·.fieldId)).Nodup) (unique : (all.map (·.fieldId)).Nodup)
     {source : Schema} {row : Row} (conforms : row.Conforms source) (id : FieldId) (w : Value)
     {value : Field → Option Value}
     (value_eq : value = fun column => match sourceField? identityFields source column.id with
-      | some nested => storedValue? identityFields column.type nested.field.type (row nested.field.id)
+      | some nested => storedValue? all column.type nested.field.type (row nested.field.id)
       | none => (identityFields.find? (·.fieldId == column.id)).map fun identity => row identity.sourceId) :
       ∀ (columns : List Field) (values : List Value),
         (∀ column ∈ columns, match sourceField? identityFields source column.id with
           | some nested => (nested.nullable → column.required = false) ∧
-              StoresType identityFields column.type nested.field.type
+              StoresType all column.id nested.field.id column.type nested.field.type
           | none => StoresMetadataColumn identityFields column) →
-        columns.mapM value = some values → fieldValueOf id columns values = some w → FoundSource identityFields row id w
+        columns.mapM value = some values → fieldValueOf id columns values = some w → FoundSource all row id w
   | [], _, _, _, found => by simp [fieldValueOf] at found
   | ⟨columnId, name, required, type⟩ :: columns, values, matching, h, found => by
     obtain ⟨v, vs, stored, rest, rfl⟩ := mapM_cons_some h
     have matches_column := matching _ (.head _)
+    have in_all {sourceId : FieldId} (mapped : isMapped identityFields sourceId columnId) :=
+      identity_of_mapped unique (isMapped_iff.mpr (subset _ (isMapped_iff.mp mapped)))
     subst value_eq
     simp only [fieldValueOf] at found
     split at matches_column
@@ -470,44 +535,48 @@ theorem found_in_entry {identityFields : List IdentityField} (unique : (identity
       split at found
       · rename_i same
         obtain rfl := Option.some.inj found
-        exact ⟨_, same ▸ identity_of_mapped unique mapped, stored_same _ _ _ _ stored⟩
+        exact ⟨_, same ▸ in_all mapped, stored_same _ _ _ _ stored⟩
       · rcases Option.or_eq_some_iff.mp found with found | ⟨_, found⟩
         · have nested_conforms := (fields_have_field false source.fields conforms.table_fields nested mem single).2
-          exact found_in_type unique id w type _ _ v matches_column.2 nested_conforms stored found
-        · exact found_in_entry unique conforms id w rfl columns vs
+          exact found_in_type unique id w _ _ type _ _ v matches_column.2 nested_conforms stored found
+        · exact found_in_entry subset unique_ids unique conforms id w rfl columns vs
             (fun column mem => matching column (.tail _ mem)) rest found
     · rename_i no_source_field
       obtain ⟨metadata_column, _, mapped, same_type, _⟩ := matches_column
       simp only at no_source_field
-      simp only [no_source_field, identity_of_mapped unique mapped, Option.map_some, Option.some.injEq] at stored
+      simp only [no_source_field, identity_of_mapped unique_ids mapped, Option.map_some, Option.some.injEq] at stored
       split at found
       · rename_i same
         obtain rfl := Option.some.inj found
-        exact ⟨_, same ▸ identity_of_mapped unique mapped, by rw [← stored]; exact sameValue_self _⟩
+        exact ⟨_, same ▸ in_all mapped, by rw [← stored]; exact sameValue_self _⟩
       · rcases Option.or_eq_some_iff.mp found with found | ⟨_, found⟩
         · obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp same_type
           simp [IcebergType.valueOf] at found
-        · exact found_in_entry unique conforms id w rfl columns vs
+        · exact found_in_entry subset unique_ids unique conforms id w rfl columns vs
             (fun column mem => matching column (.tail _ mem)) rest found
 
 /-- A reader finds the value of every source field by ID: `identity-fields` gives the ID of the column, and the index
-entry has the value of the source field in this column. This includes fields that are nested in a struct. -/
+entry has the value of the source field in this column. This includes fields that are nested in a struct, and the
+sub-fields of a `file`, which are found by their offset. -/
 theorem source_field_found_by_id (wf : metadata.WellFormed) (hs : schema ∈ metadata.schemas)
     (matching : MatchesSource metadata.identityFields source schema) (conforms : row.Conforms source)
     (not_null : ∀ identity ∈ metadata.identityFields, maxFieldId < identity.sourceId →
       (row identity.sourceId).isNull = false) :
-    ∃ entry, indexEntry? metadata source schema row = some entry ∧ ∀ identity ∈ metadata.identityFields,
-      (schema.singleValuedField? identity.fieldId).isSome →
+    ∃ entry, indexEntry? metadata source schema row = some entry ∧
+      ∀ identity ∈ withSubFields metadata.identityFields schema, (schema.singleValuedField? identity.fieldId).isSome →
         ∃ v, fieldValue? context metadata schema entry identity.fieldId = some v ∧
           SameValue v (row identity.sourceId) := by
-  have unique := wf.identity_field_ids_unique
-  obtain ⟨entry, stored, conform⟩ := row_has_entry unique matching conforms not_null
+  have unique_ids := wf.identity_field_ids_unique
+  have unique := (wf.columns_are_identity_columns schema hs).nodup_iff.mp
+    (wf.schemas_well_formed schema hs).field_ids_unique
+  obtain ⟨entry, stored, conform⟩ := row_has_entry unique_ids matching conforms not_null
   refine ⟨entry, stored, fun identity hi single => ?_⟩
   obtain ⟨field, single⟩ := Option.isSome_iff_exists.mp single
   obtain ⟨v, found⟩ := Option.isSome_iff_exists.mp (stored_field_has_value wf hs single context conform)
   refine ⟨v, found, ?_⟩
   simp only [fieldValue?, stored_field_not_stats_only wf hs single] at found
-  obtain ⟨other, ho, same⟩ := found_in_entry unique conforms _ v rfl schema.fields entry matching stored found
+  obtain ⟨other, ho, same⟩ := found_in_entry (fun _ => mem_withSubFields) unique_ids unique conforms _ v rfl
+    schema.fields entry matching stored found
   obtain rfl := Option.some.inj (ho.symm.trans (find_of_nodup unique hi))
   exact same
 
@@ -529,7 +598,7 @@ theorem storedValue_congr {ids ids' : List IdentityField} (same : isMapped ids' 
     have same_value (source : IcebergType) : storedValue? ids' value source = storedValue? ids value source :=
       funext (storedValue_congr same value source)
     cases source <;> cases v <;> simp [storedValue?, same_key, same_value]
-  | .primitive _, _, _ | .variant, _, _ => by simp [storedValue?]
+  | .primitive _, _, _ | .variant, _, _ | .file, _, _ => by simp [storedValue?]
 
 theorem storedFields_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
     ∀ (columns : List Field) (children : List (Field × Value)),
@@ -543,18 +612,21 @@ end
 mutual
 
 theorem storesType_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
-    ∀ column source : IcebergType, StoresType ids' column source = StoresType ids column source
-  | .struct columns, source => by cases source <;> simp [StoresType, storesFields_congr same columns]
-  | .list _ _ column, source => by cases source <;> simp [StoresType, same, storesType_congr same column]
-  | .map _ key _ _ value, source => by
-    cases source <;> simp [StoresType, same, storesType_congr same key, storesType_congr same value]
-  | .primitive _, source | .variant, source => by cases source <;> simp [StoresType]
+    ∀ (id sourceId : FieldId) (column source : IcebergType),
+      StoresType ids' id sourceId column source = StoresType ids id sourceId column source
+  | _, _, .struct columns, source => by cases source <;> simp [StoresType, storesFields_congr same columns]
+  | _, _, .list _ _ column, source => by
+    cases source <;> simp [StoresType, same, storesType_congr same _ _ column]
+  | _, _, .map _ key _ _ value, source => by
+    cases source <;> simp [StoresType, same, storesType_congr same _ _ key, storesType_congr same _ _ value]
+  | _, _, .primitive _, source | _, _, .variant, source | _, _, .file, source => by
+    cases source <;> simp [StoresType, same]
 
 theorem storesFields_congr {ids ids' : List IdentityField} (same : isMapped ids' = isMapped ids) :
     ∀ columns fields : List Field, StoresFields ids' columns fields = StoresFields ids columns fields
   | [], _ => by simp [StoresFields]
   | ⟨_, _, _, type⟩ :: columns, fields => by
-    simp only [StoresFields, sourceChild?, same, storesType_congr same type, storesFields_congr same columns]
+    simp only [StoresFields, sourceChild?, same, storesType_congr same _ _ type, storesFields_congr same columns]
 
 end
 
@@ -567,7 +639,8 @@ theorem isMapped_perm {ids ids' : List IdentityField} (perm : ids'.Perm ids) : i
 theorem matchesSource_perm {ids ids' : List IdentityField} (perm : ids'.Perm ids) (source schema : Schema) :
     MatchesSource ids' source schema = MatchesSource ids source schema := by
   have same := isMapped_perm perm
-  simp only [MatchesSource, sourceField?, StoresMetadataColumn, same, storesType_congr same]
+  have same_types := storesType_congr (isMapped_perm (withSubFields_perm perm schema))
+  simp only [MatchesSource, sourceField?, StoresMetadataColumn, same, same_types]
 
 omit [ExpressionLanguage Expr] in
 /-- The order of `identity-fields` does not change index entries. -/
@@ -576,16 +649,24 @@ theorem indexEntry_perm {metadata metadata' : IndexMetadata Expr}
     (unique : (metadata.identityFields.map (·.fieldId)).Nodup) (source schema : Schema) :
     indexEntry? metadata' source schema = indexEntry? metadata source schema := by
   have same := isMapped_perm perm
+  have same_values := storedValue_congr (isMapped_perm (withSubFields_perm perm schema))
   funext row
-  simp only [indexEntry?, sourceField?, same, storedValue_congr same, find_of_perm perm unique]
+  simp only [indexEntry?, sourceField?, same, same_values, find_of_perm perm unique]
 
 /-! ## Finding fields in lists and maps -/
 
+/-- The values of a sub-field. -/
+def subFieldValuesOf (id : FieldId) : List Field → List Value → List Value
+  | field :: fields, v :: values => (if field.id = id then [v] else []) ++ subFieldValuesOf id fields values
+  | _, _ => []
+
 mutual
 
-/-- All values of a field in a value. A field nested in a list or map has a value for every element. -/
-def typeValuesOf (id : FieldId) : IcebergType → Value → List Value
+/-- All values of a field in a value. A field nested in a list or map has a value for every element. `fieldId` is the ID
+of the field that has the type. -/
+def typeValuesOf (id fieldId : FieldId) : IcebergType → Value → List Value
   | .struct fields, .struct values => fieldValuesOf id fields values
+  | .file, .struct values => subFieldValuesOf id (fileFields fieldId) values
   | .list elementId _ element, .list elements => elementValuesOf id elementId element elements
   | .map keyId key valueId _ value, .map keys values =>
     elementValuesOf id keyId key keys ++ elementValuesOf id valueId value values
@@ -593,11 +674,11 @@ def typeValuesOf (id : FieldId) : IcebergType → Value → List Value
 
 /-- The values of a field in the elements of a list, or in the keys or values of a map. -/
 def elementValuesOf (id elementId : FieldId) (element : IcebergType) (elements : List Value) : List Value :=
-  elements.flatMap fun v => (if elementId = id then [v] else []) ++ typeValuesOf id element v
+  elements.flatMap fun v => (if elementId = id then [v] else []) ++ typeValuesOf id elementId element v
 
 def fieldValuesOf (id : FieldId) : List Field → List Value → List Value
   | ⟨fieldId, _, _, type⟩ :: fields, v :: values =>
-    (if fieldId = id then [v] else []) ++ typeValuesOf id type v ++ fieldValuesOf id fields values
+    (if fieldId = id then [v] else []) ++ typeValuesOf id fieldId type v ++ fieldValuesOf id fields values
   | _, _ => []
 
 end
@@ -607,10 +688,29 @@ def FoundIn (identityFields : List IdentityField) (id : FieldId) (w : Value) (so
     Prop :=
   ∃ sourceId, isMapped identityFields sourceId id ∧ ∃ w' ∈ sourceValues sourceId, SameValue w w'
 
+theorem subFieldValues_found {id : FieldId} {w : Value} : ∀ {subFields : List (String × PrimitiveType)}
+    {base : FieldId} (sourceBase : FieldId) {values : List Value},
+      w ∈ subFieldValuesOf id (assignSubFieldIds base subFields) values →
+        ∃ i < subFields.length, id = base + (i + 1) ∧
+          w ∈ subFieldValuesOf (sourceBase + (i + 1)) (assignSubFieldIds sourceBase subFields) values
+  | [], _, _, _, h => by simp [assignSubFieldIds, subFieldValuesOf] at h
+  | _ :: _, _, _, [], h => by simp [assignSubFieldIds, subFieldValuesOf] at h
+  | (_, _) :: subFields, base, sourceBase, _ :: values, h => by
+    simp only [assignSubFieldIds, subFieldValuesOf, List.mem_append] at h ⊢
+    rcases h with h | h
+    · split at h
+      · rename_i same
+        exact ⟨0, by simp, same.symm, .inl (by simpa using h)⟩
+      · cases h
+    · obtain ⟨i, hi, rfl, mem⟩ := subFieldValues_found (sourceBase + 1) h
+      refine ⟨i + 1, by simpa using hi, Nat.add_right_comm base 1 (i + 1), .inr ?_⟩
+      exact (Nat.add_right_comm sourceBase 1 (i + 1) : sourceBase + 1 + (i + 1) = _) ▸ mem
+
 theorem elements_found {identityFields : List IdentityField} {id elementId sourceId : FieldId}
     {column source : IcebergType} (mapped : isMapped identityFields sourceId elementId)
-    (element_found : ∀ v v', storedValue? identityFields column source v = some v' → ∀ w ∈ typeValuesOf id column v',
-      FoundIn identityFields id w fun sourceId => typeValuesOf sourceId source v) {elements stored : List Value}
+    (element_found : ∀ v v', storedValue? identityFields column source v = some v' →
+      ∀ w ∈ typeValuesOf id elementId column v',
+        FoundIn identityFields id w fun id => typeValuesOf id sourceId source v) {elements stored : List Value}
     (h : elements.mapM (storedValue? identityFields column source) = some stored) :
     ∀ w ∈ elementValuesOf id elementId column stored,
       FoundIn identityFields id w fun id => elementValuesOf id sourceId source elements := by
@@ -632,7 +732,7 @@ theorem elements_found {identityFields : List IdentityField} {id elementId sourc
 
 theorem child_values : ∀ {fields : List Field} {values : List Value} {child : Field × Value},
     child ∈ fields.zip values → child.2 ∈ fieldValuesOf child.1.id fields values ∧
-      ∀ id, ∀ w ∈ typeValuesOf id child.1.type child.2, w ∈ fieldValuesOf id fields values
+      ∀ id, ∀ w ∈ typeValuesOf id child.1.id child.1.type child.2, w ∈ fieldValuesOf id fields values
   | [], _, _, mem => by simp at mem
   | _ :: _, [], _, mem => by simp at mem
   | ⟨_, _, _, _⟩ :: _, _ :: _, _, mem => by
@@ -644,14 +744,23 @@ theorem child_values : ∀ {fields : List Field} {values : List Value} {child : 
 
 mutual
 
-/-- Every value that a reader finds for a nested column by ID is a value of its source field, also in lists and maps.
+/-- Every value that a reader finds for a nested column by ID is a value of its source field, also in lists and maps,
+and in the sub-fields of a `file`.
 
 No element is missing, because stored lists and maps have the same elements as the source: `stored_same`. -/
 theorem nested_values_found_by_id {identityFields : List IdentityField} (id : FieldId) :
-    ∀ (column source : IcebergType) (v stored : Value), StoresType identityFields column source →
-      storedValue? identityFields column source v = some stored → ∀ w ∈ typeValuesOf id column stored,
-        FoundIn identityFields id w fun sourceId => typeValuesOf sourceId source v
-  | .struct columns, source, v, stored, stores, h, w, mem => by
+    ∀ (columnId sourceId : FieldId) (column source : IcebergType) (v stored : Value),
+      StoresType identityFields columnId sourceId column source →
+        storedValue? identityFields column source v = some stored → ∀ w ∈ typeValuesOf id columnId column stored,
+          FoundIn identityFields id w fun id => typeValuesOf id sourceId source v
+  | _, sourceId, .file, source, v, stored, stores, h, w, mem => by
+    cases source <;> simp only [StoresType] at stores
+    simp only [storedValue?, Option.some.injEq] at h
+    subst h
+    cases v <;> simp only [typeValuesOf, List.not_mem_nil] at mem ⊢
+    obtain ⟨i, hi, rfl, found⟩ := subFieldValues_found sourceId mem
+    exact ⟨_, stores i hi, w, found, sameValue_self w⟩
+  | _, _, .struct columns, source, v, stored, stores, h, w, mem => by
     cases source <;> simp only [StoresType] at stores
     cases v <;> simp only [storedValue?, Option.some.injEq, Option.map_eq_some_iff] at h
     case struct.struct values =>
@@ -659,16 +768,16 @@ theorem nested_values_found_by_id {identityFields : List IdentityField} (id : Fi
       simp only [typeValuesOf] at mem ⊢
       exact nested_fields_found id columns _ values _ stores h w mem
     all_goals subst h; simp [typeValuesOf] at mem
-  | .list _ _ column, source, v, stored, stores, h, w, mem => by
+  | _, _, .list _ _ column, source, v, stored, stores, h, w, mem => by
     cases source <;> simp only [StoresType] at stores
     cases v <;> simp only [storedValue?, Option.some.injEq, Option.map_eq_some_iff] at h
     case list.list elements =>
       obtain ⟨_, h, rfl⟩ := h
       simp only [typeValuesOf] at mem ⊢
       exact elements_found stores.1
-        (fun v v' h => nested_values_found_by_id id column _ v v' stores.2.2 h) h w mem
+        (fun v v' h => nested_values_found_by_id id _ _ column _ v v' stores.2.2 h) h w mem
     all_goals subst h; simp [typeValuesOf] at mem
-  | .map _ key _ _ value, source, v, stored, stores, h, w, mem => by
+  | _, _, .map _ key _ _ value, source, v, stored, stores, h, w, mem => by
     cases source <;> simp only [StoresType] at stores
     cases v <;> simp only [storedValue?, Option.some.injEq, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def] at h
@@ -677,13 +786,14 @@ theorem nested_values_found_by_id {identityFields : List IdentityField} (id : Fi
       simp only [typeValuesOf, List.mem_append] at mem ⊢
       rcases mem with mem | mem
       · obtain ⟨other, mapped, w', mem, same⟩ := elements_found stores.1
-          (fun v v' h => nested_values_found_by_id id key _ v v' stores.2.1 h) hk w mem
+          (fun v v' h => nested_values_found_by_id id _ _ key _ v v' stores.2.1 h) hk w mem
         exact ⟨other, mapped, w', List.mem_append.mpr (.inl mem), same⟩
       · obtain ⟨other, mapped, w', mem, same⟩ := elements_found stores.2.2.1
-          (fun v v' h => nested_values_found_by_id id value _ v v' stores.2.2.2.2 h) hv w mem
+          (fun v v' h => nested_values_found_by_id id _ _ value _ v v' stores.2.2.2.2 h) hv w mem
         exact ⟨other, mapped, w', List.mem_append.mpr (.inr mem), same⟩
     all_goals subst h; simp [typeValuesOf] at mem
-  | .primitive _, _, _, _, _, _, _, mem | .variant, _, _, _, _, _, _, mem => by simp [typeValuesOf] at mem
+  | _, _, .primitive _, _, _, _, _, _, _, mem | _, _, .variant, _, _, _, _, _, _, mem => by
+    simp [typeValuesOf] at mem
 
 theorem nested_fields_found {identityFields : List IdentityField} (id : FieldId) :
     ∀ (columns fields : List Field) (values stored : List Value), StoresFields identityFields columns fields →
@@ -705,7 +815,7 @@ theorem nested_fields_found {identityFields : List IdentityField} (id : FieldId)
         exact ⟨_, same ▸ (child_mapped child).2, _, value, stored_same _ _ _ _ stored_value⟩
       · cases mem
     · obtain ⟨other, mapped, w', mem, same⟩ :=
-        nested_values_found_by_id id type pair.1.type pair.2 v stores_type stored_value w mem
+        nested_values_found_by_id id _ _ type pair.1.type pair.2 v stores_type stored_value w mem
       exact ⟨other, mapped, w', nested other w' mem, same⟩
     · exact nested_fields_found id columns fields values vs stores.2 rest w mem
 
