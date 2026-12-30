@@ -80,12 +80,101 @@ theorem promotion_preserves_order (old new : PrimitiveType)
       | (obtain ⟨_, rfl⟩ := pb; subst pa; rfl)
       | (subst pa; subst pb; rfl)
 
+/-! ## Statistics of promoted fields -/
+
+theorem promote_null (old new : IcebergType) : old.promote new .null = some .null := by
+  cases old <;> cases new <;> rfl
+
+theorem primitive_promote_self (type : PrimitiveType) (v : Value) :
+    (IcebergType.primitive type).promote (.primitive type) v = some v := by
+  cases type <;> cases v <;> simp [IcebergType.promote, PrimitiveType.promote]
+
+/-- Promoted values are in the same sort order as the original values, for all primitive types. -/
+theorem promotion_keeps_sort_order {old new : PrimitiveType}
+    (valid : IcebergType.WidensTo (.primitive old) (.primitive new)) {a b a' b' : Value}
+    (ha : (IcebergType.primitive old).promote (.primitive new) a = some a')
+    (hb : (IcebergType.primitive old).promote (.primitive new) b = some b') :
+    a'.sortOrder? b' = a.sortOrder? b ∧ a'.isNull = a.isNull ∧ a'.isNaN = a.isNaN := by
+  have micros : (0 : Int) < microsPerDay := by decide
+  have nanos : (0 : Int) < nanosPerDay := by decide
+  rcases widensTo_primitive.mp valid with rfl | promotes
+  · rw [primitive_promote_self] at ha hb
+    cases ha; cases hb
+    exact ⟨rfl, rfl, rfl⟩
+  · cases old <;> cases new <;> simp [PrimitiveType.promotesTo] at promotes <;>
+      cases a <;> cases b <;>
+      simp [IcebergType.promote, PrimitiveType.promote, PrimitiveType.promotesTo, promotes] at ha hb <;>
+      first
+        | (subst ha; subst hb; exact ⟨rfl, rfl, rfl⟩)
+        | (obtain ⟨_, rfl⟩ := ha
+           obtain ⟨_, rfl⟩ := hb
+           simp [Value.sortOrder?, Value.compare?, Value.isNull, Value.isNaN, compareOfLessAndEq_mul _ _ _ micros,
+             compareOfLessAndEq_mul _ _ _ nanos]
+           done)
+        | (obtain ⟨_, rfl⟩ := ha; subst hb; exact ⟨rfl, rfl, rfl⟩)
+        | (obtain ⟨_, rfl⟩ := hb; subst ha; exact ⟨rfl, rfl, rfl⟩)
+
+/-- Only a promotion of a date to a timestamp changes the representation of a value. -/
+theorem promote_unchanged {source target : PrimitiveType} (not_micros : target ≠ .timestamp)
+    (not_nanos : target ≠ .timestampNs) {v v' : Value} (h : source.promote target v = some v') :
+    v' = v ∧ (source = target ∨ source.promotesTo (.primitive target)) := by
+  unfold PrimitiveType.promote at h
+  split at h
+  · exact absurd rfl not_micros
+  · exact absurd rfl not_nanos
+  · split at h
+    · rename_i valid
+      exact ⟨(Option.some.inj h).symm, by simpa using valid⟩
+    · cases h
+
+/-- Converting a value to a type and promoting it later gives the same value as converting it to the later type. -/
+theorem promote_twice {source old new : PrimitiveType} {v first direct : Value}
+    (admitted : (IcebergType.primitive source).admits false v)
+    (valid : IcebergType.WidensTo (.primitive old) (.primitive new))
+    (h : (IcebergType.primitive source).promote (.primitive old) v = some first)
+    (h' : (IcebergType.primitive source).promote (.primitive new) v = some direct) :
+    (IcebergType.primitive old).promote (.primitive new) first = some direct := by
+  rcases widensTo_primitive.mp valid with rfl | promotes
+  · rw [primitive_promote_self, ← h, h']
+  · by_cases null : v = .null
+    · subst null
+      rw [promote_null] at h h'
+      cases h; cases h'
+      exact promote_null _ _
+    · have not_null {source target : PrimitiveType} :
+          (IcebergType.primitive source).promote (.primitive target) v = source.promote target v := by
+        cases v <;> first | exact absurd rfl null | simp [IcebergType.promote]
+      rw [not_null] at h h'
+      have not_micros : old ≠ .timestamp := by rintro rfl; simp [PrimitiveType.promotesTo] at promotes
+      have not_nanos : old ≠ .timestampNs := by rintro rfl; simp [PrimitiveType.promotesTo] at promotes
+      obtain ⟨rfl, rfl | widened⟩ := promote_unchanged not_micros not_nanos h
+      · rw [not_null, h']
+      · rw [not_null]
+        -- A type that was promoted can be promoted again only if it is a decimal
+        cases source with
+        | unknown => cases first <;> simp_all [IcebergType.admits, PrimitiveType.admits]
+        | decimal =>
+          cases old <;> simp [PrimitiveType.promotesTo] at widened
+          cases new <;> simp [PrimitiveType.promotesTo] at promotes
+          obtain ⟨rfl, _⟩ := promote_unchanged (by simp) (by simp) h'
+          simp [PrimitiveType.promote, PrimitiveType.promotesTo, promotes]
+        | _ =>
+          cases old <;> simp [PrimitiveType.promotesTo] at widened <;>
+            simp [PrimitiveType.promotesTo] at promotes
+
 /-! ## Evolution is transitive -/
 
 theorem promotesTo_trans (a b : PrimitiveType) (c : IcebergType) (hab : a.promotesTo (.primitive b))
     (hbc : b.promotesTo c) : a.promotesTo c := by
   cases a <;> cases b <;> simp_all [PrimitiveType.promotesTo]
   all_goals (split at hbc <;> simp_all <;> omega)
+
+theorem widensTo_trans {a b c : IcebergType} (hab : a.WidensTo b) (hbc : b.WidensTo c) : a.WidensTo c := by
+  rcases hab with rfl | ⟨source, rfl, promotes⟩
+  · exact hbc
+  · rcases hbc with rfl | ⟨middle, rfl, promotes'⟩
+    · exact .inr ⟨source, rfl, promotes⟩
+    · exact .inr ⟨source, rfl, promotesTo_trans source middle c promotes promotes'⟩
 
 mutual
 
@@ -246,9 +335,6 @@ theorem mapM_readable {f : Value → Option Value} {p : Value → Bool} {l : Lis
   obtain ⟨v, hv, read⟩ := mem_of_mapM_right hr mem
   obtain ⟨_, read', admitted⟩ := h v hv
   exact Option.some.inj (read'.symm.trans read) ▸ admitted
-
-theorem promote_null (old new : IcebergType) : old.promote new .null = some .null := by
-  cases old <;> cases new <;> rfl
 
 mutual
 

@@ -27,6 +27,8 @@ What goes wrong if a rule of the specification is not followed:
 
 * A lookup misses rows if `max_ordering_key` is rounded: `rounded_up_misses_row`, `rounded_down_misses_row`.
 * A scan misses rows if bounds are compared in sort order instead of as in filters: `sort_order_skips_negative_zero`.
+* A scan misses rows if bounds are compared with values of another type: `unconverted_bound_skips_row`. Bounds that were
+  stored as an earlier type are converted: `older_bound_is_converted`.
 * A lookup misses rows if the expression of a stats-only field is not pure: `other_version_misses_row`.
 
 The file also has the one exception for older region files, which does not break a rule: a date cannot be read after it
@@ -63,6 +65,33 @@ theorem sort_order_skips_negative_zero :
     ValueRange.Contains { lower := some (.floating (.finite 0)), upper := none } (.floating .negativeZero) ∧
       (Value.floating .negativeZero).sortOrder? (.floating (.finite 0)) = some .lt :=
   ⟨⟨fun _ h => Option.some.inj h ▸ .inr (by decide), nofun⟩, by decide⟩
+
+/-! ## Comparing bounds of another type
+
+The expression of a stats-only field returns the date 2024-10-04, but its `data-type` is `timestamp`. -/
+
+def day : Value := .integral 20000
+
+def dayAsTimestamp : Value := .integral 1728000000000000
+
+/-- The statistics of a region file that has only this date. -/
+def dayStats (type : IcebergType) (bound : Value) : FieldStats :=
+  { fieldId := 4, type, lowerBound := some bound, upperBound := some bound, tightBounds := none, valueCount := none
+    nullValueCount := none, nanValueCount := none, avgValueSizeInBytes := none }
+
+/-- A filter for all dates up to this one matches, but the file would be skipped if the date in the filter was compared
+with the timestamp in the bounds. It is not skipped if the date in the filter is converted. -/
+theorem unconverted_bound_skips_row :
+    let stats := dayStats (.primitive .timestamp) dayAsTimestamp
+    ValueRange.Contains { lower := none, upper := some day } day ∧
+      statsMayContain stats { lower := none, upper := some day } = false ∧
+        PrimitiveType.date.promote .timestamp day = some dayAsTimestamp ∧
+          statsMayContain stats { lower := none, upper := some dayAsTimestamp } :=
+  ⟨⟨nofun, fun _ h => Option.some.inj h ▸ .inr (by decide)⟩, by decide, rfl, by decide⟩
+
+/-- Bounds that were stored before `data-type` was promoted from `date` are converted when they are read. -/
+theorem older_bound_is_converted : (dayStats (.primitive .date) day).readAs (.primitive .timestamp) =
+    dayStats (.primitive .timestamp) dayAsTimestamp := rfl
 
 /-! ## Expressions that are not pure
 

@@ -265,6 +265,13 @@ def fieldType? (metadata : IndexMetadata Expr) (schema : Schema) (id : FieldId) 
   | some field => ExpressionLanguage.resultType schema field.expr
   | none => (schema.singleValuedField? id).map (·.type)
 
+/-- The type of the bounds of a field in `content_stats`. For a stats-only field this is `data-type`, which can be wider
+than the result type of the expression. -/
+def statsType? (metadata : IndexMetadata Expr) (schema : Schema) (id : FieldId) : Option IcebergType :=
+  match metadata.statsField? id with
+  | some field => some field.dataType
+  | none => (schema.singleValuedField? id).map (·.type)
+
 /-- The field IDs and types of the `max_ordering_key` struct under an extract schema. All fields are optional. -/
 def maxOrderingKeyFields? (metadata : IndexMetadata Expr) (schema : Schema) :
     Option (List (FieldId × IcebergType)) :=
@@ -446,6 +453,13 @@ def promotedFieldValue? (context : Context Expr) (metadata : IndexMetadata Expr)
   let target ← metadata.fieldType? schema id
   source.promote target (← fieldValue? context metadata written entry id)
 
+/-- The value of a field for an index entry, converted to the type of the bounds in `content_stats`. The result is
+`none` if there is no value, or if it is out of the range of the type. -/
+def statsValue? (context : Context Expr) (metadata : IndexMetadata Expr) (schema : Schema) (type : IcebergType)
+    (id : FieldId) (entry : IndexEntry) : Option Value := do
+  let source ← metadata.fieldType? schema id
+  source.promote type (← fieldValue? context metadata schema entry id)
+
 /-- The ordering key of an index entry. -/
 def orderingKey? (context : Context Expr) (metadata : IndexMetadata Expr) (schema : Schema) (entry : IndexEntry) :
     Option OrderingKey :=
@@ -522,13 +536,18 @@ structure Region.Valid (context : Context Expr) (metadata : IndexMetadata Expr) 
   stats_unique : ∀ stats ∈ region.tracked.contentStats, (stats.map (·.fieldId)).Nodup
   stats_fields_exist : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats, canStoreStats field.fieldId ∧
     (field.fieldId ∈ schema.allFields.map (·.field.id) ∨ field.fieldId ∈ metadata.statsFields.map (·.fieldId))
-  /-- A stats-only field has no statistics if its expression has no result for an index entry. -/
+  /-- The `data-type` of a stats-only field can be promoted after the tracking file was written. -/
+  stats_type : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats,
+    ∀ type ∈ metadata.statsType? schema field.fieldId, field.type.WidensTo type
+  /-- A stats-only field has no statistics if its expression has no result for an index entry, or if the result cannot
+  be converted to `data-type`. -/
   stats_have_values : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats,
-    field.fieldId ∈ metadata.statsFields.map (·.fieldId) → ∀ entry ∈ region.entries,
-      (fieldValue? context metadata schema entry field.fieldId).isSome
+    (metadata.fieldType? schema field.fieldId).isSome → ∀ entry ∈ region.entries,
+      (statsValue? context metadata schema field.type field.fieldId entry).isSome
   /-- Statistics of fields nested in a list or map are not checked. -/
   stats_describe_entries : ∀ stats ∈ region.tracked.contentStats, ∀ field ∈ stats,
-    ∀ values ∈ region.entries.mapM (fieldValue? context metadata schema · field.fieldId), field.Describes values
+    ∀ values ∈ region.entries.mapM (statsValue? context metadata schema field.type field.fieldId),
+      field.Describes values
 
 /-- The rules that the files of an extract must follow, independent of the source table. -/
 structure ExtractData.Valid (context : Context Expr) (metadata : IndexMetadata Expr) (extract : Extract)

@@ -63,6 +63,8 @@ structure EncryptionKey where
 /-- Statistics of one field, stored in `content_stats`. A missing metric is unknown. -/
 structure FieldStats where
   fieldId : FieldId
+  /-- The type that the bounds are stored as, which is part of the schema of the file. -/
+  type : IcebergType
   lowerBound : Option Value
   upperBound : Option Value
   tightBounds : Option Bool
@@ -71,13 +73,22 @@ structure FieldStats where
   nanValueCount : Option Nat
   avgValueSizeInBytes : Option Nat
 
+/-- Reads statistics with bounds of another type, to which the stored type was promoted after the file was written. A
+bound that is out of range is unknown. -/
+def FieldStats.readAs (stats : FieldStats) (type : IcebergType) : FieldStats :=
+  { stats with
+    type
+    lowerBound := stats.lowerBound.bind (stats.type.promote type)
+    upperBound := stats.upperBound.bind (stats.type.promote type) }
+
 /-- The ID of the stats struct of a field in `content_stats`. -/
 def statsBaseId (id : FieldId) : Nat := 10000 + 200 * id
 
 /-- Whether `content_stats` can store statistics for a field. -/
 def canStoreStats (id : FieldId) : Bool := statsBaseId id + 200 ≤ 200000000
 
-/-- Whether statistics describe the values of a field. Bounds of values without a defined order are not checked. -/
+/-- Whether statistics describe the values of a field, which have the type of the bounds. Bounds of values without a
+defined order are not checked. -/
 structure FieldStats.Describes (stats : FieldStats) (values : List Value) : Prop where
   lower_bound : ∀ bound, stats.lowerBound = some bound → bound.isNull = false ∧ bound.isNaN = false ∧
     ∀ v ∈ values, v.isNull = false → v.isNaN = false → v.sortOrder? bound ≠ some .lt

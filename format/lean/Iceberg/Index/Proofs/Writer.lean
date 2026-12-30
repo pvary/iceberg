@@ -309,6 +309,7 @@ theorem written_region_valid [LawfulExpressionLanguage Expr] (wf : metadata.Well
     simp [writtenRegion, writeRegion, List.getLast?_eq_some_getLast sound.not_empty]
   stats_unique := nofun
   stats_fields_exist := nofun
+  stats_type := nofun
   stats_have_values := nofun
   stats_describe_entries := nofun
 

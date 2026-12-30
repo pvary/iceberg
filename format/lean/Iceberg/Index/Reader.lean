@@ -165,9 +165,10 @@ def statsMayContain (stats : FieldStats) (range : ValueRange) : Bool :=
   !(stats.upperBound.any fun max => range.lower.any fun bound => max.compare? bound == some .lt) &&
     !(stats.lowerBound.any fun min => range.upper.any fun bound => min.compare? bound == some .gt)
 
-/-- Whether a scan has to read a region file, given a range of a field. A region file without statistics of the field is
-always read. -/
-def Region.mayContain (id : FieldId) (range : ValueRange) (region : Region) : Bool :=
-  (region.tracked.contentStats.bind fun stats => stats.find? (·.fieldId == id)).all (statsMayContain · range)
+/-- Whether a scan has to read a region file, given a range of a field. `type` is the current type of its bounds, which
+is also the type of the range. A region file without statistics of the field is always read. -/
+def Region.mayContain (id : FieldId) (type : IcebergType) (range : ValueRange) (region : Region) : Bool :=
+  (region.tracked.contentStats.bind fun stats => stats.find? (·.fieldId == id)).all fun stats =>
+    statsMayContain (stats.readAs type) range
 
 end Iceberg.Index

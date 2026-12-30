@@ -17,6 +17,7 @@ specific language governing permissions and limitations
 under the License.
 -/
 
+import Iceberg.Index.Proofs.Evolution
 import Iceberg.Index.Proofs.Lookup
 
 /-!
@@ -200,6 +201,9 @@ structure SameMeaning (context context' : Context Expr) (old new : IndexMetadata
   stats_ids : new.statsFields.map (·.fieldId) = old.statsFields.map (·.fieldId)
   field_type : ∀ schema id, new.fieldType? schema id = old.fieldType? schema id
   field_value : ∀ schema entry id, fieldValue? context' new schema entry id = fieldValue? context old schema entry id
+  /-- Only the type of bounds can be promoted. -/
+  stats_type : ∀ schema id, ∀ type ∈ new.statsType? schema id, ∃ old_type ∈ old.statsType? schema id,
+    old_type.WidensTo type
 
 namespace SameMeaning
 
@@ -217,6 +221,12 @@ theorem promoted_value (same : SameMeaning context context' old new) (written sc
       promotedFieldValue? context old written schema entry id := by
   simp only [promotedFieldValue?, same.field_type, same.field_value]
 
+theorem stats_value (same : SameMeaning context context' old new) (schema : Schema) (type : IcebergType)
+    (id : FieldId) :
+    statsValue? context' new schema type id = statsValue? context old schema type id := by
+  funext entry
+  simp only [statsValue?, same.field_type, same.field_value]
+
 theorem read_region (same : SameMeaning context context' old new) (files : Files Expr) (schema : Schema) :
     readRegion context' new files schema = readRegion context old files schema := by
   funext tracked
@@ -233,12 +243,13 @@ theorem region_valid (same : SameMeaning context context' old new) {schema : Sch
       rw [← id]
       exact valid.ordering_key_values_unchanged field' hf' (by rw [id, ← same.ordering_key]; exact key) pair hp
     stats_fields_exist := by rw [same.stats_ids]; exact valid.stats_fields_exist
-    stats_have_values := fun stats hs field hf stats_only entry he => by
-      rw [same.field_value]
-      exact valid.stats_have_values stats hs field hf (same.stats_ids ▸ stats_only) entry he
-    stats_describe_entries := fun stats hs field hf values hv =>
-      valid.stats_describe_entries stats hs field hf values (by
-        rw [← mapM_congr fun entry _ => same.field_value schema entry field.fieldId]; exact hv) }
+    stats_type := fun stats hs field hf type ht => by
+      obtain ⟨old_type, h, widens⟩ := same.stats_type schema field.fieldId type ht
+      exact widensTo_trans (valid.stats_type stats hs field hf old_type h) widens
+    stats_have_values := by
+      simp only [same.stats_value, same.field_type]; exact valid.stats_have_values
+    stats_describe_entries := by
+      simp only [same.stats_value]; exact valid.stats_describe_entries }
 
 theorem data_valid (same : SameMeaning context context' old new) {extract : Extract} {data : ExtractData}
     (valid : data.Valid context old extract) : data.Valid context' new extract :=
@@ -273,6 +284,7 @@ theorem sameMeaning_of_pure {metadata : IndexMetadata Expr} (wf : metadata.WellF
   stats_ids := rfl
   field_type _ _ := rfl
   field_value schema entry id := congrFun (fieldValue_same_in_every_context wf context' context schema entry) id
+  stats_type _ _ type h := ⟨type, h, .inl rfl⟩
 
 /-- An extract that is correct for its writer is correct for every reader. -/
 theorem correct_in_every_context {metadata : IndexMetadata Expr} (wf : metadata.WellFormed)
@@ -293,8 +305,10 @@ theorem readable_in_every_context {metadata : IndexMetadata Expr} (wf : metadata
 omit [ExpressionLanguage Expr] in
 theorem evolved_stats_fields {old new : List (StatsField Expr)} (length : new.length = old.length)
     (evolve : ∀ pair ∈ old.zip new, StatsFieldEvolvesTo pair.1 pair.2) :
-    new.map (·.fieldId) = old.map (·.fieldId) ∧
-      ∀ id, (new.find? (·.fieldId == id)).map (·.expr) = (old.find? (·.fieldId == id)).map (·.expr) := by
+    new.map (·.fieldId) = old.map (·.fieldId) ∧ ∀ id,
+      (new.find? (·.fieldId == id)).map (·.expr) = (old.find? (·.fieldId == id)).map (·.expr) ∧
+        ∀ field ∈ new.find? (·.fieldId == id), ∃ old_field ∈ old.find? (·.fieldId == id),
+          old_field.dataType.WidensTo field.dataType := by
   induction old generalizing new with
   | nil => cases new <;> simp_all
   | cons a old ih =>
@@ -303,18 +317,34 @@ theorem evolved_stats_fields {old new : List (StatsField Expr)} (length : new.le
     | cons b new =>
       have same_id : b.fieldId = a.fieldId := (evolve (a, b) (.head _)).same_id
       have same_expr : b.expr = a.expr := (evolve (a, b) (.head _)).same_expr
+      have widens : a.dataType.WidensTo b.dataType := (evolve (a, b) (.head _)).data_type_widens
       obtain ⟨ids, found⟩ := ih (by simpa using length) fun pair h => evolve pair (.tail _ h)
       refine ⟨by simp [ids, same_id], fun id => ?_⟩
       simp only [List.find?_cons, same_id]
-      cases a.fieldId == id <;> simp [found, same_expr]
+      cases a.fieldId == id with
+      | false => exact found id
+      | true => exact ⟨congrArg some same_expr, fun field h => ⟨a, rfl, Option.some.inj h ▸ widens⟩⟩
 
 /-- A valid update does not change the meaning of index data. -/
 theorem sameMeaning_of_update {old new : IndexMetadata Expr} {location : Location}
     (update : ValidUpdate old new location) (context : Context Expr) : SameMeaning context context old new := by
-  obtain ⟨ids, expr⟩ := evolved_stats_fields update.same_stats_field_count update.stats_fields_evolve
-  refine ⟨update.same_identity_fields, update.same_ordering_key, ids, fun schema id => ?_, fun schema entry id => ?_⟩
+  obtain ⟨ids, evolved⟩ := evolved_stats_fields update.same_stats_field_count update.stats_fields_evolve
+  refine ⟨update.same_identity_fields, update.same_ordering_key, ids, fun schema id => ?_, fun schema entry id => ?_,
+    fun schema id type h => ?_⟩
+  case refine_3 =>
+    obtain ⟨same_expr, widens⟩ := evolved id
+    simp only [IndexMetadata.statsType?, IndexMetadata.statsField?] at h ⊢
+    cases hn : new.statsFields.find? (·.fieldId == id) with
+    | some field =>
+      obtain ⟨old_field, ho, widens⟩ := widens field hn
+      rw [hn] at h
+      exact ⟨_, by rw [Option.mem_def.mp ho]; rfl, Option.some.inj h ▸ widens⟩
+    | none =>
+      have ho : old.statsFields.find? (·.fieldId == id) = none := by simpa [hn] using same_expr.symm
+      rw [hn] at h
+      exact ⟨type, by rw [ho]; exact h, .inl rfl⟩
   all_goals
-    have expr := expr id
+    have expr := (evolved id).1
     simp only [IndexMetadata.fieldType?, fieldValue?, IndexMetadata.statsField?]
     cases hn : new.statsFields.find? (·.fieldId == id) <;> cases ho : old.statsFields.find? (·.fieldId == id) <;>
       simp_all

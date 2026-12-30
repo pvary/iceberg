@@ -282,15 +282,12 @@ theorem stored_field_has_value {metadata : IndexMetadata Expr} (wf : metadata.We
 
 /-! ## Ordering keys -/
 
-/-- Every value of an ordering key belongs to a type that has an order. -/
-theorem fieldValue_admits [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
+/-- Every value of a field belongs to its type. -/
+theorem fieldValue_type [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
     (wf : metadata.WellFormed) {schema : Schema} (hs : schema ∈ metadata.schemas) {entry : IndexEntry}
-    (conform : fieldsAdmit schema.fields entry) {id : FieldId} (hi : id ∈ metadata.orderingKey) {v : Value}
-    (hv : fieldValue? context metadata schema entry id = some v) :
-    ∃ type, metadata.fieldType? schema id = some (.primitive type) ∧ type.isOrdered ∧
-      (IcebergType.primitive type).admits false v := by
-  obtain ⟨type, ht, ordered⟩ := wf.ordering_key_primitive id hi schema hs
-  refine ⟨type, ht, ordered, ?_⟩
+    (conform : fieldsAdmit schema.fields entry) {id : FieldId} {type : IcebergType}
+    (ht : metadata.fieldType? schema id = some type) {v : Value}
+    (hv : fieldValue? context metadata schema entry id = some v) : type.admits false v := by
   unfold fieldValue? at hv
   unfold IndexMetadata.fieldType? at ht
   cases stats : metadata.statsField? id with
@@ -306,6 +303,16 @@ theorem fieldValue_admits [LawfulExpressionLanguage Expr] {context : Context Exp
     have same := eq_of_nodup_map (wf.schemas_well_formed schema hs).field_ids_unique mem' mem (hid'.trans hid.symm)
     rw [← ht, ← same]
     exact admits
+
+/-- Every value of an ordering key belongs to a type that has an order. -/
+theorem fieldValue_admits [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
+    (wf : metadata.WellFormed) {schema : Schema} (hs : schema ∈ metadata.schemas) {entry : IndexEntry}
+    (conform : fieldsAdmit schema.fields entry) {id : FieldId} (hi : id ∈ metadata.orderingKey) {v : Value}
+    (hv : fieldValue? context metadata schema entry id = some v) :
+    ∃ type, metadata.fieldType? schema id = some (.primitive type) ∧ type.isOrdered ∧
+      (IcebergType.primitive type).admits false v :=
+  have ⟨type, ht, ordered⟩ := wf.ordering_key_primitive id hi schema hs
+  ⟨type, ht, ordered, fieldValue_type wf hs conform ht hv⟩
 
 /-- Every value of an ordering key is equal to itself, because its type has an order. -/
 theorem fieldValue_self [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}

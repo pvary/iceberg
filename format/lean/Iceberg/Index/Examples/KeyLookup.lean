@@ -334,6 +334,7 @@ theorem region_valid (tracked : TrackingFileEntry) (entries : List IndexEntry) (
   max_ordering_key := max
   stats_unique := by simp [region, no_stats]
   stats_fields_exist := by simp [region, no_stats]
+  stats_type := by simp [region, no_stats]
   stats_have_values := by simp [region, no_stats]
   stats_describe_entries := by simp [region, no_stats]
 

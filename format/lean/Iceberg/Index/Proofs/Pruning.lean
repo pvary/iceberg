@@ -17,6 +17,7 @@ specific language governing permissions and limitations
 under the License.
 -/
 
+import Iceberg.Index.Proofs.Evolution
 import Iceberg.Index.Proofs.Lookup
 
 /-!
@@ -28,7 +29,8 @@ A scan returns exactly the index entries of the live rows for which its filter i
   region file that is above the range. Ranges can also split an index into shards that are loaded separately:
   `shards_cover_index`. A range of a column is such a range, if the first field of the ordering key is an order
   preserving expression of the column: `column_range_is_key_range`.
-* The bounds in `content_stats`, for a range of values of any field: `stats_scan_exact`.
+* The bounds in `content_stats`, for a range of values of any field: `stats_scan_exact`. The bounds can be stored as
+  another type than the values of the field, or as an earlier type.
 -/
 
 open Iceberg.ExpressionLanguage (Context)
@@ -188,17 +190,33 @@ theorem beyond_bound {v limit bound : Value} {side result : Ordering} (not_eq : 
   · exact h ▸ bytesOrder.through not_eq (hv rfl) hl
 
 /-- Statistics never exclude a range that has a value of the file. -/
-theorem mayContain_of_contains {stats : FieldStats} {values : List Value} (describes : stats.Describes values)
-    {range : ValueRange} {v : Value} (mem : v ∈ values) (contains : range.Contains v) :
-    statsMayContain stats range := by
+theorem mayContain_of_contains {stats : FieldStats} {range : ValueRange} {v : Value}
+    (above : ∀ min, stats.lowerBound = some min → v.isNull = false → v.isNaN = false → v.sortOrder? min ≠ some .lt)
+    (below : ∀ max, stats.upperBound = some max → v.isNull = false → v.isNaN = false → v.sortOrder? max ≠ some .gt)
+    (contains : range.Contains v) : statsMayContain stats range := by
   simp only [statsMayContain, Bool.and_eq_true, Bool.not_eq_true', Option.any_eq_false, beq_eq_false_iff_ne]
   constructor
   · intro max hm bound hb lt
-    have values_below := (describes.upper_bound max hm).2.2 v mem
-    rcases contains.lower bound hb with h | h <;> cases beyond_bound (by simp) values_below lt h
+    rcases contains.lower bound hb with h | h <;> cases beyond_bound (by simp) (below max hm) lt h
   · intro min hm bound hb gt
-    have values_above := (describes.lower_bound min hm).2.2 v mem
-    rcases contains.upper bound hb with h | h <;> cases beyond_bound (by simp) values_above gt h
+    rcases contains.upper bound hb with h | h <;> cases beyond_bound (by simp) (above min hm) gt h
+
+/-- The same holds if the bounds are read as a type to which their type was promoted. `first` is the value of the file
+as the stored type, and `v` as the promoted type. -/
+theorem promoted_mayContain {stats : FieldStats} {values : List Value} (describes : stats.Describes values)
+    {stored type : PrimitiveType} (stored_type : stats.type = .primitive stored)
+    (valid : IcebergType.WidensTo (.primitive stored) (.primitive type)) {range : ValueRange} {first v : Value}
+    (mem : first ∈ values) (promoted : (IcebergType.primitive stored).promote (.primitive type) first = some v)
+    (contains : range.Contains v) : statsMayContain (stats.readAs (.primitive type)) range := by
+  refine mayContain_of_contains (fun min hm not_null not_nan => ?_) (fun max hm not_null not_nan => ?_) contains
+  · obtain ⟨bound, hb, hp⟩ := Option.bind_eq_some_iff.mp hm
+    obtain ⟨same, null, nan⟩ := promotion_keeps_sort_order valid promoted (stored_type ▸ hp)
+    rw [same]
+    exact (describes.lower_bound bound hb).2.2 first mem (null ▸ not_null) (nan ▸ not_nan)
+  · obtain ⟨bound, hb, hp⟩ := Option.bind_eq_some_iff.mp hm
+    obtain ⟨same, null, nan⟩ := promotion_keeps_sort_order valid promoted (stored_type ▸ hp)
+    rw [same]
+    exact (describes.upper_bound bound hb).2.2 first mem (null ▸ not_null) (nan ▸ not_nan)
 
 theorem filter_skips {keep : Region → Bool} {filter : IndexEntry → Bool} : ∀ {regions : List Region},
     (∀ r ∈ regions, ∀ entry ∈ r.entries, filter entry → keep r) → OnlySkips filter regions (regions.filter keep)
@@ -211,44 +229,69 @@ theorem filter_skips {keep : Region → Bool} {filter : IndexEntry → Bool} : �
     · rename_i skipped
       exact .skip (fun entry he => Bool.eq_false_iff.mpr fun hf => skipped (needed region (.head _) entry he hf)) rest
 
+/-- A field with bounds of a primitive type has values of a primitive type. -/
+theorem fieldType_primitive {metadata : IndexMetadata Expr} (wf : metadata.WellFormed) {schema : Schema}
+    (hs : schema ∈ metadata.schemas) {id : FieldId} {type : PrimitiveType}
+    (stats_type : metadata.statsType? schema id = some (.primitive type)) :
+    ∃ source, metadata.fieldType? schema id = some (.primitive source) := by
+  unfold IndexMetadata.statsType? at stats_type
+  unfold IndexMetadata.fieldType?
+  cases stats_only : metadata.statsField? id with
+  | some field =>
+    rw [stats_only] at stats_type
+    obtain ⟨source, result_type, widens⟩ :=
+      wf.stats_result_type_widens_to_data_type field (List.mem_of_find?_eq_some stats_only) schema hs
+    rw [Option.some.inj stats_type] at widens
+    rcases widens with rfl | ⟨source, rfl, _⟩
+    · exact ⟨type, result_type⟩
+    · exact ⟨source, result_type⟩
+  | none => rw [stats_only] at stats_type; exact ⟨type, stats_type⟩
+
 /-- A scan that skips region files by the bounds of a field is exact. The field can be any stats-only field, or any
-stored field that is not nested in a list or map.
+stored field that is not nested in a list or map. `type` is the type of its bounds, and the range has the same type.
 
 The expression of a stats-only field can have no result for some rows. Their region files have no bounds of the field,
 so they are not skipped. -/
-theorem stats_scan_exact {context : Context Expr} {metadata : IndexMetadata Expr} {files : Files Expr}
-    {extract : Extract} {data : ExtractData} {table : Table} {snapshot : Snapshot} (wf : metadata.WellFormed)
-    (read : readExtract context metadata files extract = some data) (valid : data.Valid context metadata extract)
-    (indexes : data.Indexes table metadata extract snapshot) (reader : Context Expr) {id : FieldId}
-    (field_exists : (metadata.fieldType? data.schema id).isSome) (range : ValueRange) (filter : IndexEntry → Bool)
-    (in_range : ∀ entry v, fieldValue? reader metadata data.schema entry id = some v → filter entry →
-      range.Contains v) :
-    ScanIsExact table metadata data.schema snapshot (data.regions.filter (Region.mayContain id range)) filter := by
+theorem stats_scan_exact [LawfulExpressionLanguage Expr] {context : Context Expr} {metadata : IndexMetadata Expr}
+    {files : Files Expr} {extract : Extract} {data : ExtractData} {table : Table} {snapshot : Snapshot}
+    (wf : metadata.WellFormed) (read : readExtract context metadata files extract = some data)
+    (valid : data.Valid context metadata extract) (indexes : data.Indexes table metadata extract snapshot)
+    (reader : Context Expr) {id : FieldId} {type : PrimitiveType}
+    (stats_type : metadata.statsType? data.schema id = some (.primitive type)) (range : ValueRange)
+    (filter : IndexEntry → Bool)
+    (in_range : ∀ entry, filter entry → (fieldValue? reader metadata data.schema entry id).isSome →
+      ∃ v, statsValue? reader metadata data.schema (.primitive type) id entry = some v ∧ range.Contains v) :
+    ScanIsExact table metadata data.schema snapshot
+      (data.regions.filter (Region.mayContain id (.primitive type) range)) filter := by
   refine scan_exact indexes (filter_skips fun r hr entry he hf => ?_)
   unfold Region.mayContain
   cases found : r.tracked.contentStats.bind fun stats => stats.find? (·.fieldId == id) with
   | none => rfl
   | some field =>
     obtain ⟨stats, hs, find⟩ := Option.bind_eq_some_iff.mp found
-    have same_id : field.fieldId = id := by simpa using List.find?_some find
+    obtain rfl : field.fieldId = id := by simpa using List.find?_some find
     have mem_stats := List.mem_of_find?_eq_some find
     have region_valid := valid.regions_valid r hr
-    have has_value : ∀ entry ∈ r.entries, (fieldValue? context metadata data.schema entry id).isSome := by
-      cases stats_only : metadata.statsField? id with
-      | some stats_field =>
-        have same : stats_field.fieldId = id := by simpa using List.find?_some stats_only
-        have mem := List.mem_map_of_mem (f := (·.fieldId)) (List.mem_of_find?_eq_some stats_only)
-        exact same_id ▸ region_valid.stats_have_values stats hs field mem_stats (same_id ▸ same ▸ mem)
-      | none =>
-        unfold IndexMetadata.fieldType? at field_exists
-        rw [stats_only, Option.isSome_map] at field_exists
-        obtain ⟨_, stored⟩ := Option.isSome_iff_exists.mp field_exists
-        exact fun entry he => stored_field_has_value wf (read_schema_and_keys read).1 stored context
-          (region_valid.entries_conform entry he)
-    simp only [fieldValue_same_in_every_context wf reader context] at in_range
-    obtain ⟨values, map, _⟩ := mapM_isSome has_value
-    obtain ⟨v, mem, hv⟩ := mem_of_mapM_left map he
-    have describes := region_valid.stats_describe_entries stats hs field mem_stats values (same_id ▸ map)
-    exact mayContain_of_contains describes mem (in_range entry v hv hf)
+    have schema_mem := (read_schema_and_keys read).1
+    obtain ⟨source, source_type⟩ := fieldType_primitive wf schema_mem stats_type
+    -- The value of the entry as the stored type
+    obtain ⟨values, map, _⟩ := mapM_isSome
+      (region_valid.stats_have_values stats hs field mem_stats (by rw [source_type]; rfl))
+    obtain ⟨first, mem, stored_value⟩ := mem_of_mapM_left map he
+    simp only [statsValue?, source_type, Option.bind_eq_bind, Option.bind_some, Option.bind_eq_some_iff] at stored_value
+    obtain ⟨result, has_result, stored_value⟩ := stored_value
+    -- The value of the entry as the current type
+    simp only [fieldValue_same_in_every_context wf reader context, statsValue?] at in_range
+    obtain ⟨v, value, contains⟩ := in_range entry hf (by rw [has_result]; rfl)
+    simp only [source_type, has_result, Option.bind_eq_bind, Option.bind_some] at value
+    have widens := region_valid.stats_type stats hs field mem_stats _ stats_type
+    obtain ⟨stored, stored_type⟩ : ∃ stored, field.type = .primitive stored := by
+      rcases widens with same | ⟨stored, same, _⟩
+      · exact ⟨type, same.symm⟩
+      · exact ⟨stored, same⟩
+    rw [stored_type] at widens stored_value
+    have admitted := fieldValue_type wf schema_mem (region_valid.entries_conform entry he) source_type has_result
+    exact promoted_mayContain (region_valid.stats_describe_entries stats hs field mem_stats values map) stored_type
+      widens mem (promote_twice admitted widens stored_value value) contains
 
 end Iceberg.Index
