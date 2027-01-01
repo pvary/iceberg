@@ -30,6 +30,7 @@ The example of `index-spec.md`, Appendix C, and proofs that it follows the speci
 * The bucket hash has the test value of `spec.md`: `hashLong_test_value`.
 * The three index metadata files are well-formed: `metadata1_wellFormed`, `metadata2_wellFormed`,
   `metadata3_wellFormed`.
+* Region file locations can be relative to the index `location`: `relative_location_follows_index`.
 * Both extracts are correct indexes of their snapshots: `extract1_correct`, `extract2_correct`.
 * The writer of `Writer.lean` creates exactly the files of the first extract: `writer_creates_extract1`. The conditions
   for it hold: `choices1_valid`, `snapshot1_indexable`.
@@ -282,6 +283,19 @@ theorem metadata2_wellFormed : metadata2.WellFormed := metadata_wellFormed _ _ _
 
 theorem metadata3_wellFormed : metadata3.WellFormed := metadata_wellFormed _ _ _ (by decide) (by decide)
 
+/-! ## Relative locations -/
+
+/-- The tracking file could also store the location of the first region file relative to the index. -/
+def relativeTracked1 : TrackingFileEntry := { tracked1 with filePath := "data/region-00001.parquet" }
+
+/-- The relative location resolves to the same file. If the index is moved, it resolves to the moved file, but the
+absolute location still resolves to the original one. -/
+theorem relative_location_follows_index :
+    let moved := { metadata1 with location := "s3://other/bucket_index" }
+    metadata1.regionLocation relativeTracked1 = regionPath1 ∧
+      moved.regionLocation relativeTracked1 = "s3://other/bucket_index/data/region-00001.parquet" ∧
+        moved.regionLocation tracked1 = regionPath1 := by decide
+
 /-! ## Extracts are correct -/
 
 def region (tracked : TrackingFileEntry) (file : RegionFile) (keys : List OrderingKey) : Region :=
@@ -314,13 +328,12 @@ theorem promote_int_self (value : Value) :
 variable (lastUpdatedMs : Int) (extracts : List Extract) (metadataLog : List MetadataLogEntry)
 
 theorem region_valid (tracked : TrackingFileEntry) (entries : List IndexEntry) (size : Nat) (keys : List OrderingKey)
-    (path_absolute : isAbsolute tracked.filePath) (format : tracked.fileFormat = .parquet)
+    (format : tracked.fileFormat = .parquet)
     (count : tracked.recordCount = entries.length) (file_size : tracked.fileSizeInBytes = size)
     (no_stats : tracked.contentStats = none) (conform : ∀ e ∈ entries, fieldsAdmit extractSchema.fields e)
     (ordered : keys.Pairwise fun a b => keyLE a b) (max : keys.getLast? = some tracked.maxOrderingKey) :
     (region tracked (regionFile entries size) keys).Valid () (metadata lastUpdatedMs extracts metadataLog)
       extractSchema where
-  file_path_absolute := path_absolute
   file_format := format
   record_count := count
   file_size := file_size
@@ -359,8 +372,8 @@ theorem data1_valid : data1.Valid () (metadata lastUpdatedMs extracts metadataLo
     intro r h
     simp only [data1, List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl
-    · exact region_valid _ _ _ _ _ _ _ (by decide) rfl rfl rfl rfl (by decide) (by decide) rfl
-    · exact region_valid _ _ _ _ _ _ _ (by decide) rfl rfl rfl rfl (by decide) (by decide) rfl
+    · exact region_valid _ _ _ _ _ _ _ rfl rfl rfl rfl (by decide) (by decide) rfl
+    · exact region_valid _ _ _ _ _ _ _ rfl rfl rfl rfl (by decide) (by decide) rfl
   tracking_entries_ordered := by show trackingFile1.entries.Pairwise _; decide
   regions_disjoint := by decide
 
@@ -370,8 +383,8 @@ theorem data2_valid : data2.Valid () (metadata lastUpdatedMs extracts metadataLo
     intro r h
     simp only [data2, List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl
-    · exact region_valid _ _ _ _ _ _ _ (by decide) rfl rfl rfl rfl (by decide) (by decide) rfl
-    · exact region_valid _ _ _ _ _ _ _ (by decide) rfl rfl rfl rfl (by decide) (by decide) rfl
+    · exact region_valid _ _ _ _ _ _ _ rfl rfl rfl rfl (by decide) (by decide) rfl
+    · exact region_valid _ _ _ _ _ _ _ rfl rfl rfl rfl (by decide) (by decide) rfl
   tracking_entries_ordered := by show trackingFile2.entries.Pairwise _; decide
   regions_disjoint := by decide
 
@@ -436,18 +449,25 @@ theorem writer_creates_extract1 : writeExtract () (events [snapshot1]) metadata1
   simp only [split, writeFiles, writeRegion, List.zipIdx, List.map, path1, path2]
   rfl
 
-theorem choices1_valid : choices1.Valid metadata1 snapshot1 where
-  region_files_absolute position := by
-    simp only [choices1, indexLocation, isAbsolute, String.toList_append]
-    rfl
-  region_files_unique i j same := by
+theorem choices1_valid : choices1.Valid metadata1 snapshot1 := by
+  have resolved (position : Nat) :
+      resolve metadata1.location (choices1.regionFile position) = choices1.regionFile position := by
+    have absolute : isAbsolute (choices1.regionFile position) := by
+      simp only [choices1, indexLocation, isAbsolute, String.toList_append]
+      rfl
+    simp [resolve, absolute]
+  constructor
+  case region_files_unique =>
+    intro i j same
+    rw [resolved, resolved] at same
     simp only [choices1, String.append_assoc, String.append_right_inj, String.append_left_inj] at same
     exact Nat.succ.inj (Nat.repr_injective same)
-  tracking_file_unique position same := by
+  case tracking_file_unique =>
+    intro position same
     have path : resolve metadata1.location choices1.trackingFile = trackingPath1 := by decide
-    have same := congrArg String.toList (path ▸ same)
+    have same := congrArg String.toList (path ▸ resolved position ▸ same)
     simp [choices1, trackingPath1, indexLocation, String.toList_append] at same
-  encrypted := nofun
+  case encrypted => nofun
 
 /-- The first snapshot meets the conditions of `writer_creates_correct_extract`. -/
 theorem snapshot1_indexable : Indexable () (events [snapshot1]) metadata1 extractSchema snapshot1 ∧
@@ -569,7 +589,7 @@ theorem refresh_commit_valid : IndexState.ValidCommit () history2 maintained (so
     · exact ⟨metadata1, rfl, .head _⟩
     · exact absurd used (by decide)
   · obtain rfl := Option.some.inj h
-    refine ⟨metadata1, rfl, refresh_valid, fun extract h new => ?_, fun _ _ _ => rfl⟩
+    refine ⟨metadata1, rfl, refresh_valid, fun extract h new => ?_, fun _ _ _ => ⟨rfl, fun _ _ _ _ => rfl⟩⟩
     simp only [metadata2, metadata, List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl
     · exact absurd (List.mem_singleton.mpr rfl) new
@@ -586,7 +606,7 @@ theorem drop_commit_valid :
     obtain rfl := List.mem_singleton.mp h
     exact ⟨metadata2, rfl, .tail _ (.head _)⟩
   · obtain rfl := Option.some.inj h
-    refine ⟨metadata2, rfl, drop_valid, fun extract h new => ?_, fun _ _ _ => rfl⟩
+    refine ⟨metadata2, rfl, drop_valid, fun extract h new => ?_, fun _ _ _ => ⟨rfl, fun _ _ _ _ => rfl⟩⟩
     obtain rfl := List.mem_singleton.mp h
     exact absurd (.tail _ (.head _)) new
 

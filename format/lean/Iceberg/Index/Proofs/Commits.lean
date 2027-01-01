@@ -115,7 +115,7 @@ theorem readExtract_congr (context : Context Expr) (metadata : IndexMetadata Exp
     {extract : Extract} (tracking : files'.tracking? (metadata.trackingLocation extract) =
       files.tracking? (metadata.trackingLocation extract))
     (regions : ∀ file ∈ files.tracking? (metadata.trackingLocation extract), ∀ entry ∈ file.entries,
-      files'.region? entry.filePath = files.region? entry.filePath) :
+      files'.region? (metadata.regionLocation entry) = files.region? (metadata.regionLocation entry)) :
     readExtract context metadata files' extract = readExtract context metadata files extract := by
   simp only [readExtract, tracking]
   congr 1; funext schema
@@ -229,10 +229,11 @@ theorem stats_value (same : SameMeaning context context' old new) (schema : Sche
   funext entry
   simp only [statsValue?, same.field_type, same.field_value]
 
-theorem read_region (same : SameMeaning context context' old new) (files : Files Expr) (schema : Schema) :
-    readRegion context' new files schema = readRegion context old files schema := by
-  funext tracked
-  simp only [readRegion, same.ordering_key_value]
+theorem read_region (same : SameMeaning context context' old new) {files : Files Expr} (schema : Schema)
+    {tracked : TrackingFileEntry}
+    (same_file : files.region? (new.regionLocation tracked) = files.region? (old.regionLocation tracked)) :
+    readRegion context' new files schema tracked = readRegion context old files schema tracked := by
+  simp only [readRegion, same_file, same.ordering_key_value]
 
 theorem region_valid (same : SameMeaning context context' old new) {schema : Schema} {region : Region}
     (valid : region.Valid context old schema) : region.Valid context' new schema :=
@@ -272,9 +273,15 @@ theorem data_indexes (same : SameMeaning context context' old new) {table : Tabl
 
 theorem read_extract (same : SameMeaning context context' old new) {files : Files Expr} {extract : Extract}
     (schema : new.schema? extract.extractSchemaId = old.schema? extract.extractSchemaId)
-    (tracking : files.tracking? (new.trackingLocation extract) = files.tracking? (old.trackingLocation extract)) :
+    (same_files : extract.ResolvesToSameFiles old new files) :
     readExtract context' new files extract = readExtract context old files extract := by
-  simp only [readExtract, schema, tracking, same.read_region]
+  simp only [readExtract, schema, same_files.1]
+  congr 1; funext schema
+  cases found : files.tracking? (old.trackingLocation extract) with
+  | none => rfl
+  | some tracking =>
+    simp only [Option.bind_eq_bind, Option.bind_some]
+    rw [mapM_congr fun tracked mem => same.read_region schema (same_files.2 tracking found tracked mem)]
 
 end SameMeaning
 
@@ -296,14 +303,14 @@ theorem correct_in_every_context {metadata : IndexMetadata Expr} (wf : metadata.
     extract.Correct context' table metadata files snapshot := by
   obtain ⟨data, read, valid, indexes⟩ := correct
   have same := sameMeaning_of_pure wf context context'
-  exact ⟨data, (same.read_extract rfl rfl).trans read, same.data_valid valid, indexes⟩
+  exact ⟨data, (same.read_extract rfl ⟨rfl, fun _ _ _ _ => rfl⟩).trans read, same.data_valid valid, indexes⟩
 
 theorem readable_in_every_context {metadata : IndexMetadata Expr} (wf : metadata.WellFormed)
     (context context' : Context Expr) {files : Files Expr} {extract : Extract}
     (readable : extract.Readable context metadata files) : extract.Readable context' metadata files := by
   obtain ⟨data, read, valid⟩ := readable
   have same := sameMeaning_of_pure wf context context'
-  exact ⟨data, (same.read_extract rfl rfl).trans read, same.data_valid valid⟩
+  exact ⟨data, (same.read_extract rfl ⟨rfl, fun _ _ _ _ => rfl⟩).trans read, same.data_valid valid⟩
 
 omit [ExpressionLanguage Expr] in
 theorem evolved_stats_fields {old new : List (StatsField Expr)} (unique : (new.map (·.fieldId)).Nodup)
@@ -362,7 +369,7 @@ theorem kept_extract_correct {old new : IndexMetadata Expr} {location : Location
     (update : ValidUpdate old new location) (wf : new.WellFormed) {context : Context Expr} {table : Table}
     {files : Files Expr} {snapshot : Snapshot}
     {extract : Extract} (kept : extract ∈ new.extracts)
-    (tracking : files.tracking? (new.trackingLocation extract) = files.tracking? (old.trackingLocation extract))
+    (same_files : extract.ResolvesToSameFiles old new files)
     (correct : extract.Correct context table old files snapshot) :
     extract.Correct context table new files snapshot := by
   obtain ⟨data, read, valid, indexes⟩ := correct
@@ -373,7 +380,7 @@ theorem kept_extract_correct {old new : IndexMetadata Expr} {location : Location
     have mem := update.referenced_schemas_kept data.schema (List.mem_of_find?_eq_some found) ⟨extract, kept, id.symm⟩
     rw [found, IndexMetadata.schema?, ← id]
     exact find_of_nodup wf.schema_ids_unique mem
-  exact ⟨data, (same.read_extract schema tracking).trans read, same.data_valid valid, same.data_indexes indexes⟩
+  exact ⟨data, (same.read_extract schema same_files).trans read, same.data_valid valid, same.data_indexes indexes⟩
 
 /-! ## Commits -/
 

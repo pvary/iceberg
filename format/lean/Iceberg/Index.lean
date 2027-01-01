@@ -42,6 +42,7 @@ The specification is modeled as follows:
 * JSON, Avro, Parquet, and ORC encodings. A missing optional list is an empty list.
 * The expression language, which is the interface `ExpressionLanguage`.
 * Key management. A file only records whether it is encrypted.
+* Resolving the `uri` of a `file` value against the location of the source table. An index stores the `uri` as is.
 
 ## Assumptions
 
@@ -377,6 +378,11 @@ structure TrackingFileEntry where
   /-- 131 -/
   keyMetadata : Option (List UInt8)
 
+/-- The location of a region file. -/
+def IndexMetadata.regionLocation {Expr : Type} (metadata : IndexMetadata Expr) (tracked : TrackingFileEntry) :
+    Location :=
+  resolve metadata.location tracked.filePath
+
 structure TrackingFile where
   entries : List TrackingFileEntry
   sizeInBytes : Nat
@@ -518,7 +524,7 @@ structure ExtractData where
 
 def readRegion (context : Context Expr) (metadata : IndexMetadata Expr) (files : Files Expr) (schema : Schema)
     (tracked : TrackingFileEntry) : Option Region := do
-  let file ← files.region? tracked.filePath
+  let file ← files.region? (metadata.regionLocation tracked)
   let entries ← file.entries.mapM (promoteFields file.schema.fields schema.fields)
   let keys ← entries.mapM (orderingKey? context metadata schema)
   return { tracked, file, entries, keys }
@@ -535,7 +541,6 @@ def readExtract (context : Context Expr) (metadata : IndexMetadata Expr) (files 
 /-- The rules that a region file and its tracking file entry must follow. -/
 structure Region.Valid (context : Context Expr) (metadata : IndexMetadata Expr) (schema : Schema) (region : Region) :
     Prop where
-  file_path_absolute : isAbsolute region.tracked.filePath
   file_format : region.tracked.fileFormat = region.file.format
   record_count : region.tracked.recordCount = region.file.entries.length
   file_size : region.tracked.fileSizeInBytes = region.file.sizeInBytes
@@ -673,6 +678,14 @@ structure ValidUpdate {Expr : Type} (old new : IndexMetadata Expr) (location : L
     new.metadataLog <:+ old.metadataLog
   metadata_log_limited : ∀ max ∈ new.previousVersionsMax?, new.metadataLog.length ≤ max
 
+/-- Whether an extract has the same files with both index metadata files. Relative locations can resolve to other files
+if the index `location` changes. -/
+def Extract.ResolvesToSameFiles {Expr : Type} (extract : Extract) (old new : IndexMetadata Expr) (files : Files Expr) :
+    Prop :=
+  files.tracking? (new.trackingLocation extract) = files.tracking? (old.trackingLocation extract) ∧
+    ∀ tracking ∈ files.tracking? (old.trackingLocation extract), ∀ tracked ∈ tracking.entries,
+      files.region? (new.regionLocation tracked) = files.region? (old.regionLocation tracked)
+
 /-- The state of one index: the catalog's pointer to the current metadata file, and the files in storage.
 
 `written`, `committed`, and `extractIds` are history that no implementation stores. They express that names and IDs are
@@ -720,7 +733,7 @@ def Referenced (state : IndexState Expr) (location : Location) : Prop :=
     ∃ metadata ∈ state.currentMetadata?, ∃ extract ∈ metadata.extracts,
       location = metadata.trackingLocation extract ∨
         ∃ tracking ∈ state.files.tracking? (metadata.trackingLocation extract),
-          ∃ entry ∈ tracking.entries, location = entry.filePath
+          ∃ entry ∈ tracking.entries, location = metadata.regionLocation entry
 
 variable [ExpressionLanguage Expr]
 
@@ -752,8 +765,7 @@ structure ValidCommit (context : Context Expr) (history : List Table) (state : I
   update : ∀ location, base = some location → ∃ old, state.files.metadata? location = some old ∧
     ValidUpdate old new location ∧
     (∀ extract ∈ new.extracts, extract ∉ old.extracts → ValidNewExtract context history state old.schemas new extract) ∧
-    ∀ extract ∈ new.extracts, extract ∈ old.extracts →
-      state.files.tracking? (new.trackingLocation extract) = state.files.tracking? (old.trackingLocation extract)
+    ∀ extract ∈ new.extracts, extract ∈ old.extracts → extract.ResolvesToSameFiles old new state.files
 
 /-- The transitions of an index. A rejected commit is not a transition, because it changes nothing. -/
 inductive Step (history : List Table) : IndexState Expr → IndexState Expr → Prop where

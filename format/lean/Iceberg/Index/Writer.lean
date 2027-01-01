@@ -59,7 +59,7 @@ structure WriterChoices where
   changes. -/
   targetRecordCount : Nat
   trackingFile : Location
-  /-- The location of each region file, by its position in the tracking file. -/
+  /-- The location of each region file, by its position in the tracking file. It can be relative. -/
   regionFile : Nat → Location
   keyId : Option String
   keyMetadata : List UInt8
@@ -69,9 +69,10 @@ structure WriterChoices where
 /-- The rules for the choices of a writer. -/
 structure WriterChoices.Valid {Expr : Type} (choices : WriterChoices) (metadata : IndexMetadata Expr)
     (snapshot : Snapshot) : Prop where
-  region_files_absolute : ∀ i, isAbsolute (choices.regionFile i)
-  region_files_unique : ∀ i j, choices.regionFile i = choices.regionFile j → i = j
-  tracking_file_unique : ∀ i, choices.regionFile i ≠ resolve metadata.location choices.trackingFile
+  region_files_unique : ∀ i j,
+    resolve metadata.location (choices.regionFile i) = resolve metadata.location (choices.regionFile j) → i = j
+  tracking_file_unique : ∀ i,
+    resolve metadata.location (choices.regionFile i) ≠ resolve metadata.location choices.trackingFile
   encrypted : snapshot.keyId.isSome → choices.keyId.isSome
 
 /-! ## Sorting and splitting index entries -/
@@ -161,7 +162,7 @@ def NewExtract.store {Expr : Type} (new : NewExtract) (metadata : IndexMetadata 
   if location = metadata.trackingLocation new.extract then
     some (.tracking new.tracking)
   else
-    match new.regions.find? (·.1.filePath == location) with
+    match new.regions.find? (metadata.regionLocation ·.1 == location) with
     | some (_, file) => some (.region file)
     | none => files location
 

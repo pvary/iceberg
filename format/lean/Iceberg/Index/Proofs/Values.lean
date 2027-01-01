@@ -465,7 +465,7 @@ theorem orderingKey_same_in_every_context {metadata : IndexMetadata Expr} (wf : 
 theorem readRegion_some {context : Context Expr} {metadata : IndexMetadata Expr} {files : Files Expr} {schema : Schema}
     {tracked : TrackingFileEntry} {region : Region}
     (h : readRegion context metadata files schema tracked = some region) :
-    files.region? tracked.filePath = some region.file ∧ region.tracked = tracked ∧
+    files.region? (metadata.regionLocation tracked) = some region.file ∧ region.tracked = tracked ∧
       region.file.entries.mapM (promoteFields region.file.schema.fields schema.fields) = some region.entries ∧
       region.entries.mapM (orderingKey? context metadata schema) = some region.keys := by
   simp only [readRegion, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h

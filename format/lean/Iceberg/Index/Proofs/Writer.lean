@@ -271,10 +271,9 @@ structure Sound (context : Context Expr) (metadata : IndexMetadata Expr) (schema
   sorted : entries.Pairwise fun a b => keyLE a.1 b.1
 
 theorem written_region_valid [LawfulExpressionLanguage Expr] (wf : metadata.WellFormed) (hs : schema ∈ metadata.schemas)
-    {choices : WriterChoices} (absolute : ∀ i, isAbsolute (choices.regionFile i)) {entries : List KeyedEntry}
+    {choices : WriterChoices} {entries : List KeyedEntry}
     (sound : Sound context metadata schema entries) (position : Nat) :
     (writtenRegion choices schema (entries, position)).Valid context metadata schema where
-  file_path_absolute := absolute position
   file_format := rfl
   record_count := rfl
   file_size := rfl
@@ -316,7 +315,8 @@ theorem written_region_valid [LawfulExpressionLanguage Expr] (wf : metadata.Well
 /-- A region file that was written can be read back. -/
 theorem read_written_region {choices : WriterChoices} {files : Files Expr} {entries : List KeyedEntry}
     (sound : Sound context metadata schema entries) {position : Nat}
-    (stored : files.region? (choices.regionFile position) = some (writeRegion choices schema entries position).2) :
+    (stored : files.region? (resolve metadata.location (choices.regionFile position)) =
+      some (writeRegion choices schema entries position).2) :
     readRegion context metadata files schema (writeRegion choices schema entries position).1 =
       some (writtenRegion choices schema (entries, position)) := by
   have read : (entries.map (·.2)).mapM (promoteFields schema.fields schema.fields) = some (entries.map (·.2)) :=
@@ -326,7 +326,8 @@ theorem read_written_region {choices : WriterChoices} {files : Files Expr} {entr
   have keys : (entries.map (·.2)).mapM (orderingKey? context metadata schema) = some (entries.map (·.1)) := by
     rw [List.mapM_map]
     exact mapM_eq_map sound.keys
-  have path : (writeRegion choices schema entries position).1.filePath = choices.regionFile position := rfl
+  have path : metadata.regionLocation (writeRegion choices schema entries position).1 =
+      resolve metadata.location (choices.regionFile position) := rfl
   simp only [readRegion, path, stored, Option.bind_eq_bind, Option.bind_some]
   simp only [writeRegion, read, keys, Option.bind_some]
   rfl
@@ -336,13 +337,15 @@ omit [ExpressionLanguage Expr] in
 theorem region_stored {choices : WriterChoices} (valid : choices.Valid metadata snapshot)
     {split : List (List KeyedEntry)} (files : Files Expr) {entries : List KeyedEntry} {position : Nat}
     (mem : (entries, position) ∈ split.zipIdx) :
-    ((writeFiles choices schema snapshot split).store metadata files).region? (choices.regionFile position) =
-      some (writeRegion choices schema entries position).2 := by
+    ((writeFiles choices schema snapshot split).store metadata files).region?
+      (resolve metadata.location (choices.regionFile position)) =
+        some (writeRegion choices schema entries position).2 := by
   have other_file := valid.tracking_file_unique position
   have found : (writeFiles choices schema snapshot split).regions.find?
-      (·.1.filePath == choices.regionFile position) = some (writeRegion choices schema entries position) := by
+      (metadata.regionLocation ·.1 == resolve metadata.location (choices.regionFile position)) =
+        some (writeRegion choices schema entries position) := by
     cases found : (writeFiles choices schema snapshot split).regions.find?
-        (·.1.filePath == choices.regionFile position) with
+        (metadata.regionLocation ·.1 == resolve metadata.location (choices.regionFile position)) with
     | none =>
       have not_found := List.find?_eq_none.mp found _ (List.mem_map_of_mem mem)
       exact absurd (beq_self_eq_true _) not_found
@@ -354,7 +357,7 @@ theorem region_stored {choices : WriterChoices} (valid : choices.Valid metadata 
       have at_position' : split[position']? = some entries' := List.mem_zipIdx_iff_getElem?.mp mem'
       obtain rfl := Option.some.inj (at_position.symm.trans at_position')
       rfl
-  have not_tracking : choices.regionFile position ≠
+  have not_tracking : resolve metadata.location (choices.regionFile position) ≠
       metadata.trackingLocation (writeFiles choices schema snapshot split).extract := other_file
   simp only [Files.region?, NewExtract.store, ite_eq_right not_tracking, found]
 
@@ -395,7 +398,7 @@ theorem written_files_correct [LawfulExpressionLanguage Expr] (wf : metadata.Wel
   · refine { tracking_file_size := rfl, regions_valid := ?_, tracking_entries_ordered := ?_, regions_disjoint := ?_ }
     · intro region hr
       obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hr
-      exact written_region_valid wf hs valid.region_files_absolute (sound_at p hp) p.2
+      exact written_region_valid wf hs (sound_at p hp) p.2
     · refine List.pairwise_map.mpr (List.pairwise_map.mpr (disjoint.imp_of_mem fun {a b} ha hb after => ?_))
       obtain ⟨last, hl, max⟩ := max_key a ha
       obtain ⟨last', hl', max'⟩ := max_key b hb
