@@ -192,7 +192,28 @@ def MatchesSource (identityFields : List IdentityField) (source extractSchema : 
 
 mutual
 
-/-- Whether the type of a field can evolve to its type in an extract schema that is added later. -/
+/-- Whether two types have the same nested fields. The types and the optionality of the fields can differ. -/
+def SameNestedFields : IcebergType → IcebergType → Prop
+  | .struct a, .struct b => SameFields a b
+  | .list idA _ a, .list idB _ b => idB = idA ∧ SameNestedFields a b
+  | .map keyIdA keyA valueIdA _ valueA, .map keyIdB keyB valueIdB _ valueB =>
+    keyIdB = keyIdA ∧ SameNestedFields keyA keyB ∧ valueIdB = valueIdA ∧ SameNestedFields valueA valueB
+  | .file, .file => True
+  | .primitive _, .primitive _ | .primitive _, .variant | .variant, .primitive _ | .variant, .variant => True
+  | _, _ => False
+
+/-- Whether fields are the same, except for their types and optionality: the IDs, names, order, and nesting. -/
+def SameFields : List Field → List Field → Prop
+  | [], [] => True
+  | ⟨idA, nameA, _, a⟩ :: restA, ⟨idB, nameB, _, b⟩ :: restB =>
+    idB = idA ∧ nameB = nameA ∧ SameNestedFields a b ∧ SameFields restA restB
+  | _, _ => False
+
+end
+
+mutual
+
+/-- Whether the type of a field in a region file can be read as its type in the schema of an extract. -/
 def TypeEvolvesTo : IcebergType → IcebergType → Prop
   | .primitive old, .primitive new => IcebergType.WidensTo (.primitive old) (.primitive new)
   | .primitive .unknown, .variant => True
@@ -216,7 +237,7 @@ def FieldsEvolveTo : List Field → List Field → Prop
 
 end
 
-/-- Extract schema evolution. -/
+/-- Whether an extract with the schema `new` can use region files that were written with the schema `old`. -/
 def SchemaEvolvesTo (old new : Schema) : Prop := FieldsEvolveTo old.fields new.fields
 
 /-- Whether a stats-only field can evolve to the field with the same ID in a later index metadata file. -/
@@ -314,7 +335,9 @@ structure WellFormed (metadata : IndexMetadata Expr) : Prop where
   -- Extract schemas
   schema_ids_unique : (metadata.schemas.map (·.schemaId)).Nodup
   schemas_well_formed : ∀ schema ∈ metadata.schemas, schema.WellFormed
-  schemas_evolve : metadata.schemas.Pairwise SchemaEvolvesTo
+  /-- The order of the schemas has no meaning. Whether an extract can use a region file that was written with another
+  schema is checked for each region file, see `Region.Valid`. -/
+  schemas_have_same_fields : metadata.schemas.Pairwise fun a b => SameFields a.fields b.fields
   /-- Every field is an identity column, including nested fields and the sub-fields of a `file`. -/
   columns_are_identity_columns : ∀ schema ∈ metadata.schemas,
     (schema.allFields.map (·.field.id)).Perm ((withSubFields metadata.identityFields schema).map (·.fieldId))
@@ -544,9 +567,9 @@ structure Region.Valid (context : Context Expr) (metadata : IndexMetadata Expr) 
   file_format : region.tracked.fileFormat = region.file.format
   record_count : region.tracked.recordCount = region.file.entries.length
   file_size : region.tracked.fileSizeInBytes = region.file.sizeInBytes
-  /-- An extract must not use a region file written with an extract schema that was added after its own. Each extract
-  schema widens all earlier ones, so the schema of the file must evolve to the schema of the extract. -/
-  schema_not_newer : SchemaEvolvesTo region.file.schema schema
+  /-- An extract can use a region file that was written with another extract schema, if the only changes are promoted
+  types and fields that became optional. -/
+  schema_evolves : SchemaEvolvesTo region.file.schema schema
   /-- An extract must not use a region file if promotion changes the values of a stats-only field in `ordering-key`.
   For other stats-only fields, `stats_describe_entries` rejects earlier stats that do not match the changed values. -/
   ordering_key_values_unchanged : ∀ field ∈ metadata.statsFields, field.fieldId ∈ metadata.orderingKey →
@@ -663,9 +686,8 @@ structure ValidUpdate {Expr : Type} (old new : IndexMetadata Expr) (location : L
   stats_fields_evolve : ∀ field ∈ old.statsFields, ∀ evolved ∈ new.statsFields, evolved.fieldId = field.fieldId →
     StatsFieldEvolvesTo field evolved
 
-  -- Extract schemas are appended, and can be removed when no extract references them
-  schemas_appended : ∃ kept added, new.schemas = kept ++ added ∧ kept.Sublist old.schemas ∧
-    ∀ last ∈ old.schemas.getLast?, ∀ schema ∈ added, SchemaEvolvesTo last schema
+  -- Extract schemas can be added with the same fields, and can be removed when no extract references them
+  same_schema_fields : ∀ schema ∈ old.schemas, ∀ other ∈ new.schemas, SameFields schema.fields other.fields
   referenced_schemas_kept : ∀ schema ∈ old.schemas,
     (∃ extract ∈ new.extracts, extract.extractSchemaId = schema.schemaId) → schema ∈ new.schemas
 

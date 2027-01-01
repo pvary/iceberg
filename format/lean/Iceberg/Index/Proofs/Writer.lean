@@ -277,7 +277,7 @@ theorem written_region_valid [LawfulExpressionLanguage Expr] (wf : metadata.Well
   file_format := rfl
   record_count := rfl
   file_size := rfl
-  schema_not_newer := schemaEvolvesTo_refl schema
+  schema_evolves := schemaEvolvesTo_refl schema
   ordering_key_values_unchanged := by
     intro field _ hi pair hp
     have same : pair.1 = pair.2 ∧ pair.1 ∈ entries.map (·.2) := by

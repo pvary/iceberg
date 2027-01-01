@@ -23,11 +23,9 @@ import Iceberg.Index.Proofs.Values
 # Proofs: Extract Schema Evolution
 
 * Valid type promotions keep the order of values: `promotion_preserves_order`.
-* Comparing a new extract schema with the last one is sufficient, because the last one widens all earlier ones:
-  `compare_with_last_is_sufficient`. This includes schemas that the same commit removes: `added_schema_widens_earlier`.
-* A region file that an extract uses can be read with any extract schema that is added later:
-  `region_file_stays_readable`. The only exception is a date that is out of the range of the timestamp type that it is
-  promoted to.
+* A region file that an extract uses can also be used with other extract schemas, if its schema evolves to them:
+  `region_file_reusable`. The order in which the schemas were added does not matter. The only exception is a date that
+  is out of the range of the timestamp type that it is promoted to.
 -/
 
 open Iceberg.ExpressionLanguage (Context)
@@ -251,36 +249,6 @@ theorem schemaEvolvesTo_refl (schema : Schema) : SchemaEvolvesTo schema schema :
 theorem schemaEvolvesTo_trans (a b c : Schema) (hab : SchemaEvolvesTo a b) (hbc : SchemaEvolvesTo b c) :
     SchemaEvolvesTo a c := fieldsEvolveTo_trans _ _ _ hab hbc
 
-/-- A schema that widens the last extract schema widens all of them. -/
-theorem evolves_from_last {schemas : List Schema} {new : Schema} (evolved : schemas.Pairwise SchemaEvolvesTo)
-    (last_evolves : ∀ last ∈ schemas.getLast?, SchemaEvolvesTo last new) :
-    ∀ schema ∈ schemas, SchemaEvolvesTo schema new := by
-  intro schema mem
-  obtain ⟨earlier, last, split⟩ := List.eq_nil_or_concat schemas |>.resolve_left (List.ne_nil_of_mem mem)
-  rw [List.concat_eq_append] at split
-  subst split
-  have last_evolves := last_evolves last (by simp)
-  rcases List.mem_append.mp mem with mem | mem
-  · exact schemaEvolvesTo_trans _ _ _ ((List.pairwise_append.mp evolved).2.2 _ mem _ (.head _)) last_evolves
-  · exact List.mem_singleton.mp mem ▸ last_evolves
-
-/-- Comparing a new extract schema with the last one is sufficient. -/
-theorem compare_with_last_is_sufficient (schemas : List Schema) (new : Schema)
-    (evolved : schemas.Pairwise SchemaEvolvesTo) (last_evolves : ∀ last ∈ schemas.getLast?, SchemaEvolvesTo last new) :
-    (schemas ++ [new]).Pairwise SchemaEvolvesTo :=
-  List.pairwise_append.mpr ⟨evolved, List.pairwise_singleton _ _, fun schema mem _ added =>
-    List.mem_singleton.mp added ▸ evolves_from_last evolved last_evolves schema mem⟩
-
-/-- An extract schema that a commit adds widens every earlier one, including those that the same commit removes. -/
-theorem added_schema_widens_earlier {Expr : Type} {old new : IndexMetadata Expr} {location : Location}
-    (update : ValidUpdate old new location) (evolved : old.schemas.Pairwise SchemaEvolvesTo) {schema added : Schema}
-    (earlier : schema ∈ old.schemas) (is_new : added ∈ new.schemas) (not_old : added ∉ old.schemas) :
-    SchemaEvolvesTo schema added := by
-  obtain ⟨kept, appended, split, sublist, compared⟩ := update.schemas_appended
-  have mem : added ∈ appended :=
-    (List.mem_append.mp (split ▸ is_new)).resolve_left fun h => not_old (sublist.subset h)
-  exact evolves_from_last evolved (fun last h => compared last h added mem) schema earlier
-
 /-! ## Reading values with a later type -/
 
 mutual
@@ -430,18 +398,16 @@ theorem region_file_readable (file : RegionFile) (schema : Schema) (evolves : Sc
   obtain ⟨entry', promoted', admitted⟩ := fields_readable _ _ written evolves (conform written hw) (in_range written hw)
   exact Option.some.inj (promoted.symm.trans promoted') ▸ admitted
 
-/-- A region file that an extract uses can be read with every extract schema that is added later, unless a date is out
-of range. -/
-theorem region_file_stays_readable {Expr : Type} [ExpressionLanguage Expr] {context : Context Expr}
-    {old new : IndexMetadata Expr} {location : Location} (update : ValidUpdate old new location) (wf : old.WellFormed)
-    {schema : Schema} (used : schema ∈ old.schemas) {region : Region} (valid : region.Valid context old schema)
-    {added : Schema} (is_new : added ∈ new.schemas) (not_old : added ∉ old.schemas)
-    (in_range : ∀ entry ∈ region.file.entries, FieldDatesInRange region.file.schema.fields added.fields entry) :
-    SchemaEvolvesTo region.file.schema added ∧
-      ∃ entries, region.file.entries.mapM (promoteFields region.file.schema.fields added.fields) = some entries ∧
-        ∀ entry ∈ entries, fieldsAdmit added.fields entry := by
-  have evolves := schemaEvolvesTo_trans _ _ _ valid.schema_not_newer
-    (added_schema_widens_earlier update wf.schemas_evolve used is_new not_old)
-  exact ⟨evolves, region_file_readable _ _ evolves valid.file_entries_conform in_range⟩
+/-- A region file that an extract uses can also be used with any extract schema that the schema of the extract evolves
+to, no matter when the schemas were added, unless a date is out of range. -/
+theorem region_file_reusable {Expr : Type} [ExpressionLanguage Expr] {context : Context Expr}
+    {metadata : IndexMetadata Expr} {schema other : Schema} {region : Region}
+    (valid : region.Valid context metadata schema) (evolves : SchemaEvolvesTo schema other)
+    (in_range : ∀ entry ∈ region.file.entries, FieldDatesInRange region.file.schema.fields other.fields entry) :
+    SchemaEvolvesTo region.file.schema other ∧
+      ∃ entries, region.file.entries.mapM (promoteFields region.file.schema.fields other.fields) = some entries ∧
+        ∀ entry ∈ entries, fieldsAdmit other.fields entry :=
+  have evolves := schemaEvolvesTo_trans _ _ _ valid.schema_evolves evolves
+  ⟨evolves, region_file_readable _ _ evolves valid.file_entries_conform in_range⟩
 
 end Iceberg.Index

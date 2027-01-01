@@ -337,7 +337,7 @@ theorem region_valid (tracked : TrackingFileEntry) (entries : List IndexEntry) (
   file_format := format
   record_count := count
   file_size := file_size
-  schema_not_newer := schemaEvolvesTo_refl _
+  schema_evolves := schemaEvolvesTo_refl _
   ordering_key_values_unchanged := by
     intro field hf _ pair hp
     simp only [metadata, List.mem_singleton] at hf
@@ -533,7 +533,11 @@ theorem definition_unchanged (old new : IndexMetadata Expr) (location : Location
     simp only [metadata, List.mem_singleton] at hf he
     subst hf he
     exact ⟨rfl, rfl, .inl rfl⟩
-  case schemas_appended => exact ⟨[extractSchema], [], rfl, .refl _, by simp⟩
+  case same_schema_fields =>
+    intro schema hs other ho
+    obtain rfl := List.mem_singleton.mp hs
+    obtain rfl := List.mem_singleton.mp ho
+    exact ⟨rfl, rfl, trivial, rfl, rfl, trivial, rfl, rfl, trivial, trivial⟩
   case referenced_schemas_kept => intro schema h _; exact h
   case extracts_unchanged => exact extracts_unchanged
   case metadata_log => exact .inl (log ▸ List.suffix_refl _)
